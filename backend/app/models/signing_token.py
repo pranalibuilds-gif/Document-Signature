@@ -27,6 +27,12 @@ class SigningToken(Base):
         nullable=False,
         index=True,
     )
+    recipient_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("document_recipients.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     recipient_name: Mapped[str] = mapped_column(String(255), nullable=False)
     recipient_email: Mapped[str] = mapped_column(String(320), nullable=False)
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
@@ -51,6 +57,10 @@ class SigningToken(Base):
     )
 
     document: Mapped[Document] = relationship(back_populates="signing_tokens")
+    recipient: Mapped[DocumentRecipient | None] = relationship(
+        back_populates="signing_tokens"
+    )
 
 
+from app.models.document_recipient import DocumentRecipient
 from app.models.document import Document

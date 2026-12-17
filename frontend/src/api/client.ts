@@ -1,12 +1,20 @@
 import type {
   AuditEvent,
+  DocumentRecipient,
   DocumentRecord,
+  DocumentStatus,
   GuestDocument,
+  RecipientDispatchResult,
+  RecipientInput,
+  ReminderResponse,
+  RoutingMode,
+  SelfSignResponse,
   SendDocumentResponse,
   SignatureField,
   SignatureFieldInput,
   TokenResponse,
   User,
+  VoidDocumentResponse,
 } from './types'
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '/api').replace(/\/$/, '')
@@ -175,6 +183,45 @@ export const api = {
     apiRequest<SignatureField[]>(`/docs/${encodeURIComponent(id)}/fields`, {
       method: 'PUT',
       body: JSON.stringify({ fields }),
+    }),
+
+  getRecipients: (id: string) =>
+    apiRequest<DocumentRecipient[]>(`/docs/${encodeURIComponent(id)}/recipients`),
+
+  saveRecipients: (id: string, routingMode: RoutingMode, recipients: RecipientInput[]) =>
+    apiRequest<DocumentRecipient[]>(`/docs/${encodeURIComponent(id)}/recipients`, {
+      method: 'PUT',
+      body: JSON.stringify({ routing_mode: routingMode, recipients }),
+    }),
+
+  sendRecipients: (id: string) =>
+    apiRequest<{ document_id: string; status: DocumentStatus; routing_mode: RoutingMode; dispatched_recipients: RecipientDispatchResult[] }>(
+      `/docs/${encodeURIComponent(id)}/send`,
+      { method: 'POST', body: '{}' },
+    ),
+
+  remindDocument: (id: string) =>
+    apiRequest<ReminderResponse>(`/docs/${encodeURIComponent(id)}/remind`, { method: 'POST', body: '{}' }),
+
+  voidDocument: (id: string, reason?: string) =>
+    apiRequest<VoidDocumentResponse>(`/docs/${encodeURIComponent(id)}/void`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason?.trim() || null }),
+    }),
+
+  reissueRecipient: (id: string, recipientId: string, payload: { name?: string; email?: string }) =>
+    apiRequest<RecipientDispatchResult>(
+      `/docs/${encodeURIComponent(id)}/recipients/${encodeURIComponent(recipientId)}/reissue`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  selfSignDocument: (
+    id: string,
+    signatures: { field_id: string; signature_image_base64: string }[],
+  ) =>
+    apiRequest<SelfSignResponse>(`/docs/${encodeURIComponent(id)}/self-sign`, {
+      method: 'POST',
+      body: JSON.stringify({ signatures }),
     }),
 
   sendDocument: (id: string, recipient_name: string, recipient_email: string) =>

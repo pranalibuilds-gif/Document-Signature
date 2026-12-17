@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from fastapi import (
     APIRouter,
+    Body,
     Depends,
     File,
     Form,
@@ -19,8 +20,8 @@ from fastapi import (
     status as http_status,
 )
 from fastapi.responses import Response
-from sqlalchemy import delete, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -29,22 +30,43 @@ from app.core.security import generate_signing_token
 from app.models import (
     DeliveryStatus,
     Document,
+    DocumentRecipient,
     DocumentStatus,
+    RecipientStatus,
+    RoutingMode,
     SignatureField,
     SigningToken,
     User,
 )
 from app.routers.auth import get_current_user
-from app.schemas.document import DocumentResponse
+from app.schemas.document import DocumentResponse, SelfSignRequest, SelfSignResponse
+from app.schemas.signing import decode_signature_image
 from app.schemas.signature import (
     SendDocumentRequest,
     SendDocumentResponse,
     SignatureFieldResponse,
     SignatureFieldSaveRequest,
 )
+from app.schemas.recipient import (
+    MultiSendResponse,
+    RecipientDispatchResult,
+    RecipientResponse,
+    RecipientsSaveRequest,
+    ReissueRecipientRequest,
+    ReminderResponse,
+    VoidDocumentRequest,
+    VoidDocumentResponse,
+)
 from app.services.audit_service import record_audit_event
 from app.services.email_service import EmailBackend, EmailDeliveryError, EmailMessage, get_email_service
-from app.services.pdf_service import PdfInspectionError, inspect_pdf_bytes
+from app.services.pdf_service import (
+    CertificateParticipant,
+    PdfInspectionError,
+    PdfStampingError,
+    append_completion_certificate,
+    inspect_pdf_bytes,
+    stamp_signatures_on_pdf,
+)
 from app.services.storage_service import StorageBackend, get_storage_service
 from app.utils.request_meta import RequestMeta, get_request_meta
 
@@ -87,6 +109,22 @@ def _safe_filename(filename: str | None) -> str:
     if basename in {"", ".", ".."}:
         return "document.pdf"
     return basename[:255]
+
+
+def _cleanup_saved_signature(storage: StorageBackend, storage_key: str) -> None:
+    try:
+        storage.delete(storage_key)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        logger.exception(
+            "Orphaned self-signed PDF could not be removed",
+            extra={"storage_key": storage_key},
+        )
+        raise HTTPException(
+            status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Signed PDF cleanup failed after a database error",
+        ) from exc
 
 
 def _get_owned_document(
@@ -270,6 +308,108 @@ def download_document_file(
     )
 
 
+@router.put(
+    "/{document_id}/recipients",
+    response_model=list[RecipientResponse],
+)
+def save_document_recipients(
+    document_id: uuid.UUID,
+    payload: RecipientsSaveRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    request_meta: RequestMeta = Depends(get_request_meta),
+) -> list[DocumentRecipient]:
+    document = _get_owned_document(
+        db, document_id, current_user.id, for_update=True
+    )
+    if document.status != DocumentStatus.DRAFT:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Recipients can only be changed while the document is a draft",
+        )
+
+    try:
+        db.execute(
+            update(SignatureField)
+            .where(SignatureField.document_id == document.id)
+            .values(recipient_id=None)
+        )
+        db.flush()
+        db.execute(
+            delete(DocumentRecipient).where(
+                DocumentRecipient.document_id == document.id
+            )
+        )
+        recipients = [
+            DocumentRecipient(
+                document_id=document.id,
+                name=recipient.name,
+                email=str(recipient.email).lower(),
+                signing_order=(
+                    recipient.signing_order
+                    if payload.routing_mode == RoutingMode.SEQUENTIAL
+                    else 1
+                ),
+                status=RecipientStatus.WAITING,
+            )
+            for recipient in payload.recipients
+        ]
+        document.routing_mode = payload.routing_mode
+        db.add_all(recipients)
+        record_audit_event(
+            db,
+            document_id=document.id,
+            event_type="RECIPIENTS_SAVED",
+            actor_type="SENDER",
+            actor_id=current_user.id,
+            actor_email=current_user.email,
+            request_meta=request_meta,
+            metadata={
+                "recipient_count": len(recipients),
+                "routing_mode": payload.routing_mode.value,
+            },
+        )
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    return list(
+        db.scalars(
+            select(DocumentRecipient)
+            .where(DocumentRecipient.document_id == document.id)
+            .order_by(
+                DocumentRecipient.signing_order.asc(),
+                DocumentRecipient.created_at.asc(),
+                DocumentRecipient.id.asc(),
+            )
+        ).all()
+    )
+
+
+@router.get(
+    "/{document_id}/recipients",
+    response_model=list[RecipientResponse],
+)
+def get_document_recipients(
+    document_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[DocumentRecipient]:
+    document = _get_owned_document(db, document_id, current_user.id)
+    return list(
+        db.scalars(
+            select(DocumentRecipient)
+            .where(DocumentRecipient.document_id == document.id)
+            .order_by(
+                DocumentRecipient.signing_order.asc(),
+                DocumentRecipient.created_at.asc(),
+                DocumentRecipient.id.asc(),
+            )
+        ).all()
+    )
+
+
 @router.put("/{document_id}/fields", response_model=list[SignatureFieldResponse])
 def save_signature_fields(
     document_id: uuid.UUID,
@@ -295,9 +435,28 @@ def save_signature_fields(
             detail="Signature field page number exceeds the document page count",
         )
 
+    requested_recipient_ids = {
+        field.recipient_id for field in payload.fields if field.recipient_id is not None
+    }
+    if requested_recipient_ids:
+        valid_recipient_ids = set(
+            db.scalars(
+                select(DocumentRecipient.id).where(
+                    DocumentRecipient.document_id == document.id,
+                    DocumentRecipient.id.in_(requested_recipient_ids),
+                )
+            ).all()
+        )
+        if valid_recipient_ids != requested_recipient_ids:
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Signature field recipient must belong to this document",
+            )
+
     fields = [
         SignatureField(
             document_id=document.id,
+            recipient_id=field.recipient_id,
             page_number=field.page_number,
             x_norm=field.x_norm,
             y_norm=field.y_norm,
@@ -375,43 +534,17 @@ def _safe_delivery_error(
     return message[:500] or "Email delivery failed"
 
 
-@router.post("/{document_id}/send", response_model=SendDocumentResponse)
-def send_document_for_signature(
-    document_id: uuid.UUID,
-    payload: SendDocumentRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    email_service: EmailBackend = Depends(get_email_service),
-    request_meta: RequestMeta = Depends(get_request_meta),
-) -> SendDocumentResponse:
-    document = _get_owned_document(
-        db,
-        document_id,
-        current_user.id,
-        for_update=True,
-    )
-    if document.status not in {DocumentStatus.DRAFT, DocumentStatus.PENDING}:
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail="Only draft or pending documents can be sent",
-        )
-
-    has_fields = db.scalar(
-        select(SignatureField.id)
-        .where(SignatureField.document_id == document.id)
-        .limit(1)
-    )
-    if has_fields is None:
-        raise HTTPException(
-            status_code=http_status.HTTP_400_BAD_REQUEST,
-            detail="At least one signature field must be placed before sending",
-        )
-
-    now = datetime.now(timezone.utc)
+def _create_recipient_token(
+    db: Session,
+    document: Document,
+    recipient: DocumentRecipient,
+    *,
+    now: datetime,
+) -> tuple[SigningToken, str, str]:
     previous_tokens = db.scalars(
         select(SigningToken)
         .where(
-            SigningToken.document_id == document.id,
+            SigningToken.recipient_id == recipient.id,
             SigningToken.revoked_at.is_(None),
         )
         .with_for_update()
@@ -423,39 +556,38 @@ def send_document_for_signature(
     expires_at = now + timedelta(hours=settings.signing_link_expire_hours)
     signing_token = SigningToken(
         document_id=document.id,
-        recipient_name=payload.recipient_name,
-        recipient_email=str(payload.recipient_email),
+        recipient_id=recipient.id,
+        recipient_name=recipient.name,
+        recipient_email=recipient.email,
         token_hash=token_hash,
         delivery_status=DeliveryStatus.PENDING,
         expires_at=expires_at,
     )
-    signing_url = f"{settings.frontend_base_url.rstrip('/')}/sign#token={raw_token}"
-    document.status = DocumentStatus.PENDING
     db.add(signing_token)
-    record_audit_event(
-        db,
-        document_id=document.id,
-        event_type="LINK_GENERATED",
-        actor_type="SENDER",
-        actor_id=current_user.id,
-        actor_email=current_user.email,
-        request_meta=request_meta,
-        metadata={"recipient_email": str(payload.recipient_email)},
-    )
+    signing_url = f"{settings.frontend_base_url.rstrip('/')}/sign#token={raw_token}"
+    return signing_token, raw_token, signing_url
 
-    try:
-        db.commit()
-    except SQLAlchemyError:
-        db.rollback()
-        raise
 
+def _deliver_recipient_invitation(
+    db: Session,
+    document: Document,
+    recipient: DocumentRecipient,
+    signing_token: SigningToken,
+    *,
+    raw_token: str,
+    signing_url: str,
+    current_user: User,
+    request_meta: RequestMeta,
+    email_service: EmailBackend,
+    success_event: str = "EMAIL_SENT",
+) -> RecipientDispatchResult:
     email_message = EmailMessage(
-        to_email=str(payload.recipient_email),
-        recipient_name=payload.recipient_name,
+        to_email=recipient.email,
+        recipient_name=recipient.name,
         sender_name=current_user.name,
         document_title=document.title,
         signing_url=signing_url,
-        expires_at=expires_at,
+        expires_at=signing_token.expires_at,
     )
     try:
         email_service.send_signing_invitation(email_message)
@@ -472,12 +604,9 @@ def send_document_for_signature(
             document_id=document.id,
             event_type="EMAIL_DELIVERY_FAILED",
             actor_type="SYSTEM",
-            actor_email=str(payload.recipient_email),
+            actor_email=recipient.email,
             request_meta=request_meta,
-            metadata={
-                "recipient_email": str(payload.recipient_email),
-                "error": safe_error,
-            },
+            metadata={"recipient_email": recipient.email, "error": safe_error},
         )
     else:
         signing_token.delivery_status = DeliveryStatus.SENT
@@ -485,11 +614,11 @@ def send_document_for_signature(
         record_audit_event(
             db,
             document_id=document.id,
-            event_type="EMAIL_SENT",
+            event_type=success_event,
             actor_type="SYSTEM",
-            actor_email=str(payload.recipient_email),
+            actor_email=recipient.email,
             request_meta=request_meta,
-            metadata={"recipient_email": str(payload.recipient_email)},
+            metadata={"recipient_email": recipient.email},
         )
 
     try:
@@ -498,13 +627,755 @@ def send_document_for_signature(
         db.rollback()
         raise
 
-    return SendDocumentResponse(
-        document_id=document.id,
-        status=document.status,
-        recipient_name=payload.recipient_name,
-        recipient_email=payload.recipient_email,
+    return RecipientDispatchResult(
+        recipient_id=recipient.id,
+        recipient_name=recipient.name,
+        recipient_email=recipient.email,
+        signing_order=recipient.signing_order,
+        status=recipient.status,
         delivery_status=signing_token.delivery_status,
         last_delivery_error=signing_token.last_delivery_error,
         expires_at=signing_token.expires_at,
         signing_url=signing_url,
+    )
+
+
+def _validate_dispatch_assignments(
+    db: Session,
+    document: Document,
+    recipients: list[DocumentRecipient],
+) -> list[SignatureField]:
+    fields = list(
+        db.scalars(
+            select(SignatureField)
+            .where(SignatureField.document_id == document.id)
+            .order_by(SignatureField.id.asc())
+        ).all()
+    )
+    if not recipients:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="At least one recipient must be assigned before sending",
+        )
+    if not fields:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="At least one signature field must be placed before sending",
+        )
+
+    recipient_ids = {recipient.id for recipient in recipients}
+    assigned_field_ids = {
+        field.recipient_id for field in fields if field.recipient_id is not None
+    }
+    if any(field.recipient_id not in recipient_ids for field in fields):
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="Every signature field must belong to a recipient on this document",
+        )
+    recipients_without_fields = [
+        recipient for recipient in recipients if recipient.id not in assigned_field_ids
+    ]
+    if recipients_without_fields:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="Every recipient must have at least one assigned signature field",
+        )
+
+    if document.routing_mode == RoutingMode.SEQUENTIAL:
+        orders = [recipient.signing_order for recipient in recipients]
+        if sorted(orders) != list(range(1, len(recipients) + 1)):
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail="Sequential signing orders must be a unique, gap-free sequence from 1 to N",
+            )
+    else:
+        for recipient in recipients:
+            recipient.signing_order = 1
+    return fields
+
+
+def _sync_send_recipients(
+    db: Session,
+    document: Document,
+    payload: SendDocumentRequest,
+    recipients: list[DocumentRecipient],
+    fields: list[SignatureField],
+) -> list[DocumentRecipient]:
+    if payload.recipients is not None:
+        requested_by_email = {
+            str(item.email).lower(): item for item in payload.recipients
+        }
+        existing_by_email = {recipient.email.lower(): recipient for recipient in recipients}
+        if not recipients:
+            if len(requested_by_email) != 1:
+                raise HTTPException(
+                    status_code=http_status.HTTP_400_BAD_REQUEST,
+                    detail="Save recipients and assign their fields before multi-recipient dispatch",
+                )
+            input_recipient = next(iter(requested_by_email.values()))
+            recipient = DocumentRecipient(
+                document_id=document.id,
+                name=input_recipient.name,
+                email=str(input_recipient.email).lower(),
+                signing_order=input_recipient.signing_order,
+                status=RecipientStatus.WAITING,
+            )
+            db.add(recipient)
+            db.flush()
+            for field in fields:
+                if field.recipient_id is None:
+                    field.recipient_id = recipient.id
+            recipients = [recipient]
+        else:
+            if set(requested_by_email) != set(existing_by_email):
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Send recipient list must match the saved recipients",
+                )
+            for email, input_recipient in requested_by_email.items():
+                existing = existing_by_email[email]
+                existing.name = input_recipient.name
+                existing.signing_order = input_recipient.signing_order
+
+    if payload.routing_mode is not None:
+        document.routing_mode = payload.routing_mode
+
+    if not recipients and payload.recipient_name is not None:
+        recipient = DocumentRecipient(
+            document_id=document.id,
+            name=payload.recipient_name,
+            email=str(payload.recipient_email).lower(),
+            signing_order=1,
+            status=RecipientStatus.WAITING,
+        )
+        db.add(recipient)
+        db.flush()
+        for field in fields:
+            field.recipient_id = recipient.id
+        recipients = [recipient]
+        document.routing_mode = RoutingMode.PARALLEL
+    elif payload.recipient_name is not None:
+        if len(recipients) != 1:
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Use saved recipient records instead of legacy recipient fields",
+            )
+        recipient = recipients[0]
+        recipient.name = payload.recipient_name
+        recipient.email = str(payload.recipient_email).lower()
+
+    if document.routing_mode == RoutingMode.PARALLEL:
+        for recipient in recipients:
+            recipient.signing_order = 1
+    elif sorted(recipient.signing_order for recipient in recipients) != list(
+        range(1, len(recipients) + 1)
+    ):
+        raise HTTPException(
+            status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Sequential signing orders must be a unique, gap-free sequence from 1 to N",
+        )
+    return recipients
+
+
+@router.post(
+    "/{document_id}/send",
+    response_model=SendDocumentResponse | MultiSendResponse,
+)
+def send_document_for_signature(
+    document_id: uuid.UUID,
+    payload: SendDocumentRequest = Body(default_factory=SendDocumentRequest),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    email_service: EmailBackend = Depends(get_email_service),
+    request_meta: RequestMeta = Depends(get_request_meta),
+) -> SendDocumentResponse | MultiSendResponse:
+    document = _get_owned_document(
+        db,
+        document_id,
+        current_user.id,
+        for_update=True,
+    )
+    if document.status not in {DocumentStatus.DRAFT, DocumentStatus.PENDING}:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Only draft or pending documents can be sent",
+        )
+
+    recipients = list(
+        db.scalars(
+            select(DocumentRecipient)
+            .where(DocumentRecipient.document_id == document.id)
+            .order_by(DocumentRecipient.signing_order.asc(), DocumentRecipient.id.asc())
+            .with_for_update()
+        ).all()
+    )
+    fields = list(
+        db.scalars(
+            select(SignatureField)
+            .where(SignatureField.document_id == document.id)
+            .order_by(SignatureField.id.asc())
+            .with_for_update()
+        ).all()
+    )
+    recipients = _sync_send_recipients(db, document, payload, recipients, fields)
+    _validate_dispatch_assignments(db, document, recipients)
+
+    if document.status == DocumentStatus.DRAFT:
+        active_recipients = (
+            recipients
+            if document.routing_mode == RoutingMode.PARALLEL
+            else [recipient for recipient in recipients if recipient.signing_order == 1]
+        )
+        for recipient in recipients:
+            recipient.status = (
+                RecipientStatus.PENDING
+                if recipient in active_recipients
+                else RecipientStatus.WAITING
+            )
+    else:
+        if document.routing_mode == RoutingMode.PARALLEL:
+            for recipient in recipients:
+                if recipient.status not in {
+                    RecipientStatus.SIGNED,
+                    RecipientStatus.DECLINED,
+                }:
+                    recipient.status = RecipientStatus.PENDING
+        active_recipients = [
+            recipient
+            for recipient in recipients
+            if recipient.status == RecipientStatus.PENDING
+        ]
+
+    if not active_recipients:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="There are no pending recipients to dispatch",
+        )
+
+    now = datetime.now(timezone.utc)
+    staged: list[tuple[DocumentRecipient, SigningToken, str, str]] = []
+    document.status = DocumentStatus.PENDING
+    for recipient in active_recipients:
+        signing_token, raw_token, signing_url = _create_recipient_token(
+            db, document, recipient, now=now
+        )
+        staged.append((recipient, signing_token, raw_token, signing_url))
+        record_audit_event(
+            db,
+            document_id=document.id,
+            event_type="LINK_GENERATED",
+            actor_type="SENDER",
+            actor_id=current_user.id,
+            actor_email=current_user.email,
+            request_meta=request_meta,
+            metadata={
+                "recipient_email": recipient.email,
+                "recipient_id": str(recipient.id),
+            },
+        )
+
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    results = [
+        _deliver_recipient_invitation(
+            db,
+            document,
+            recipient,
+            signing_token,
+            raw_token=raw_token,
+            signing_url=signing_url,
+            current_user=current_user,
+            request_meta=request_meta,
+            email_service=email_service,
+        )
+        for recipient, signing_token, raw_token, signing_url in staged
+    ]
+    if (
+        len(results) == 1
+        and payload.recipient_name is not None
+        and payload.recipients is None
+    ):
+        result = results[0]
+        return SendDocumentResponse(
+            document_id=document.id,
+            status=document.status,
+            recipient_name=result.recipient_name,
+            recipient_email=result.recipient_email,
+            delivery_status=result.delivery_status,
+            last_delivery_error=result.last_delivery_error,
+            expires_at=result.expires_at,
+            signing_url=result.signing_url,
+        )
+    return MultiSendResponse(
+        document_id=document.id,
+        status=document.status,
+        routing_mode=document.routing_mode,
+        dispatched_recipients=results,
+    )
+
+
+@router.post(
+    "/{document_id}/remind",
+    response_model=ReminderResponse,
+)
+def remind_pending_recipients(
+    document_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    email_service: EmailBackend = Depends(get_email_service),
+    request_meta: RequestMeta = Depends(get_request_meta),
+) -> ReminderResponse:
+    document = _get_owned_document(
+        db, document_id, current_user.id, for_update=True
+    )
+    if document.status != DocumentStatus.PENDING:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Reminders can only be sent for pending documents",
+        )
+    recipients = list(
+        db.scalars(
+            select(DocumentRecipient)
+            .where(
+                DocumentRecipient.document_id == document.id,
+                DocumentRecipient.status == RecipientStatus.PENDING,
+            )
+            .order_by(DocumentRecipient.signing_order.asc(), DocumentRecipient.id.asc())
+            .with_for_update()
+        ).all()
+    )
+    if not recipients:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="There are no pending recipients to remind",
+        )
+
+    now = datetime.now(timezone.utc)
+    staged: list[tuple[DocumentRecipient, SigningToken, str, str]] = []
+    for recipient in recipients:
+        token, raw_token, signing_url = _create_recipient_token(
+            db, document, recipient, now=now
+        )
+        staged.append((recipient, token, raw_token, signing_url))
+        record_audit_event(
+            db,
+            document_id=document.id,
+            event_type="LINK_GENERATED",
+            actor_type="SENDER",
+            actor_id=current_user.id,
+            actor_email=current_user.email,
+            request_meta=request_meta,
+            metadata={
+                "recipient_email": recipient.email,
+                "recipient_id": str(recipient.id),
+                "reminder": True,
+            },
+        )
+
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    results = [
+        _deliver_recipient_invitation(
+            db,
+            document,
+            recipient,
+            token,
+            raw_token=raw_token,
+            signing_url=signing_url,
+            current_user=current_user,
+            request_meta=request_meta,
+            email_service=email_service,
+            success_event="REMINDER_SENT",
+        )
+        for recipient, token, raw_token, signing_url in staged
+    ]
+    return ReminderResponse(
+        document_id=document.id,
+        status=document.status,
+        dispatched_recipients=results,
+    )
+
+
+@router.post(
+    "/{document_id}/void",
+    response_model=VoidDocumentResponse,
+)
+def void_document(
+    document_id: uuid.UUID,
+    payload: VoidDocumentRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    request_meta: RequestMeta = Depends(get_request_meta),
+) -> VoidDocumentResponse:
+    document = _get_owned_document(
+        db, document_id, current_user.id, for_update=True
+    )
+    if document.status not in {
+        DocumentStatus.PENDING,
+        DocumentStatus.ACTION_REQUIRED,
+    }:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Only pending or action-required documents can be voided",
+        )
+
+    now = datetime.now(timezone.utc)
+    active_tokens = db.scalars(
+        select(SigningToken)
+        .where(
+            SigningToken.document_id == document.id,
+            SigningToken.revoked_at.is_(None),
+        )
+        .with_for_update()
+    ).all()
+    for token in active_tokens:
+        token.revoked_at = now
+    document.status = DocumentStatus.VOIDED
+    document.rejection_reason = payload.reason
+    record_audit_event(
+        db,
+        document_id=document.id,
+        event_type="DOCUMENT_VOIDED",
+        actor_type="SENDER",
+        actor_id=current_user.id,
+        actor_email=current_user.email,
+        request_meta=request_meta,
+        metadata={"reason": payload.reason},
+    )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    return VoidDocumentResponse(
+        document_id=document.id,
+        status=document.status,
+        reason=document.rejection_reason,
+    )
+
+
+@router.post(
+    "/{document_id}/recipients/{recipient_id}/reissue",
+    response_model=RecipientDispatchResult,
+)
+def reissue_declined_recipient(
+    document_id: uuid.UUID,
+    recipient_id: uuid.UUID,
+    payload: ReissueRecipientRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    email_service: EmailBackend = Depends(get_email_service),
+    request_meta: RequestMeta = Depends(get_request_meta),
+) -> RecipientDispatchResult:
+    document = _get_owned_document(
+        db, document_id, current_user.id, for_update=True
+    )
+    if document.status != DocumentStatus.ACTION_REQUIRED:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Only action-required documents can reissue a recipient",
+        )
+
+    recipient = db.scalar(
+        select(DocumentRecipient)
+        .where(
+            DocumentRecipient.id == recipient_id,
+            DocumentRecipient.document_id == document.id,
+        )
+        .with_for_update()
+    )
+    if recipient is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail="Recipient not found",
+        )
+    if recipient.status != RecipientStatus.DECLINED:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Only declined recipients can be reissued",
+        )
+
+    new_email = str(payload.email).lower() if payload.email is not None else None
+    if new_email is not None:
+        email_in_use = db.scalar(
+            select(DocumentRecipient.id).where(
+                DocumentRecipient.document_id == document.id,
+                DocumentRecipient.email == new_email,
+                DocumentRecipient.id != recipient.id,
+            )
+        )
+        if email_in_use is not None:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail="Another recipient on this document already uses that email",
+            )
+        recipient.email = new_email
+    if payload.name is not None:
+        recipient.name = payload.name
+    recipient.status = RecipientStatus.PENDING
+    recipient.decline_reason = None
+    document.status = DocumentStatus.PENDING
+
+    now = datetime.now(timezone.utc)
+    token, raw_token, signing_url = _create_recipient_token(
+        db, document, recipient, now=now
+    )
+    record_audit_event(
+        db,
+        document_id=document.id,
+        event_type="RECIPIENT_REISSUED",
+        actor_type="SENDER",
+        actor_id=current_user.id,
+        actor_email=current_user.email,
+        request_meta=request_meta,
+        metadata={
+            "recipient_id": str(recipient.id),
+            "recipient_email": recipient.email,
+        },
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Another recipient on this document already uses that email",
+        ) from exc
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    return _deliver_recipient_invitation(
+        db,
+        document,
+        recipient,
+        token,
+        raw_token=raw_token,
+        signing_url=signing_url,
+        current_user=current_user,
+        request_meta=request_meta,
+        email_service=email_service,
+    )
+
+
+@router.post(
+    "/{document_id}/self-sign",
+    response_model=SelfSignResponse,
+)
+def self_sign_document(
+    document_id: uuid.UUID,
+    payload: SelfSignRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage_service),
+    request_meta: RequestMeta = Depends(get_request_meta),
+) -> SelfSignResponse:
+    if db.get_bind().dialect.name == "sqlite":
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    document = _get_owned_document(
+        db,
+        document_id,
+        current_user.id,
+        for_update=True,
+    )
+    if document.status != DocumentStatus.DRAFT:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Only a draft document can be self-signed",
+        )
+    recipients = db.scalars(
+        select(DocumentRecipient.id).where(
+            DocumentRecipient.document_id == document.id
+        )
+    ).all()
+    if recipients:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Remove external recipients before self-signing this document",
+        )
+    now = datetime.now(timezone.utc)
+    active_tokens = db.scalars(
+        select(SigningToken.id).where(
+            SigningToken.document_id == document.id,
+            SigningToken.revoked_at.is_(None),
+            SigningToken.used_at.is_(None),
+            SigningToken.expires_at > now,
+        )
+    ).all()
+    if active_tokens:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail="Revoke external signing links before self-signing this document",
+        )
+
+    fields = list(
+        db.scalars(
+            select(SignatureField)
+            .where(SignatureField.document_id == document.id)
+            .order_by(SignatureField.page_number.asc(), SignatureField.id.asc())
+        ).all()
+    )
+    if not fields:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="Place at least one signature field before self-signing",
+        )
+    fields_by_id = {field.id: field for field in fields}
+    signatures_by_id = {
+        signature.field_id: decode_signature_image(
+            signature.signature_image_base64
+        )
+        for signature in payload.signatures
+    }
+    submitted_field_ids = set(signatures_by_id)
+    if submitted_field_ids - fields_by_id.keys():
+        raise HTTPException(
+            status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A submitted signature field does not belong to this document",
+        )
+    required_field_ids = {field.id for field in fields if field.required}
+    if required_field_ids - submitted_field_ids:
+        raise HTTPException(
+            status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Every required signature field must be completed",
+        )
+
+    completed_at = now
+    signed_storage_key = f"signed/{document.id}/{uuid.uuid4()}.pdf"
+    saved_signed_pdf = False
+    committed = False
+    try:
+        try:
+            original_pdf = storage.read_bytes(document.original_storage_key)
+        except (OSError, ValueError) as exc:
+            logger.exception(
+                "Original PDF could not be read for self-signing",
+                extra={"document_id": str(document.id)},
+            )
+            raise HTTPException(
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Stored document is unavailable",
+            ) from exc
+        if hashlib.sha256(original_pdf).hexdigest() != document.original_sha256:
+            logger.error(
+                "Original PDF failed SHA-256 integrity verification",
+                extra={"document_id": str(document.id)},
+            )
+            raise HTTPException(
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Stored document integrity verification failed",
+            )
+
+        stamped_pdf = stamp_signatures_on_pdf(
+            original_pdf,
+            [
+                (fields_by_id[field_id], image_bytes)
+                for field_id, image_bytes in signatures_by_id.items()
+            ],
+        )
+        pre_certificate_sha256 = hashlib.sha256(stamped_pdf).hexdigest()
+        signed_pdf = append_completion_certificate(
+            stamped_pdf,
+            document_id=document.id,
+            title=document.title,
+            original_sha256=document.original_sha256,
+            pre_certificate_sha256=pre_certificate_sha256,
+            routing_label="SELF-SIGNED",
+            participants=[
+                CertificateParticipant(
+                    role="Sender / signer",
+                    name=current_user.name,
+                    email=current_user.email,
+                    status="SIGNED",
+                    timestamp=completed_at,
+                    ip_address=request_meta.ip_address,
+                    user_agent=request_meta.user_agent,
+                )
+            ],
+            completed_at=completed_at,
+        )
+        signed_sha256 = hashlib.sha256(signed_pdf).hexdigest()
+        saved_signed_pdf = True
+        storage.save_bytes(
+            signed_storage_key,
+            signed_pdf,
+            content_type="application/pdf",
+        )
+
+        document.status = DocumentStatus.SIGNED
+        document.is_self_signed = True
+        document.signed_storage_key = signed_storage_key
+        document.pre_certificate_sha256 = pre_certificate_sha256
+        document.signed_sha256 = signed_sha256
+        document.completed_at = completed_at
+        document.page_count = inspect_pdf_bytes(signed_pdf).page_count
+        record_audit_event(
+            db,
+            document_id=document.id,
+            event_type="DOCUMENT_SELF_SIGNED",
+            actor_type="SENDER",
+            actor_id=current_user.id,
+            actor_email=current_user.email,
+            request_meta=request_meta,
+            metadata={
+                "original_sha256": document.original_sha256,
+                "pre_certificate_sha256": pre_certificate_sha256,
+                "signed_sha256": signed_sha256,
+                "signature_count": len(signatures_by_id),
+            },
+        )
+        record_audit_event(
+            db,
+            document_id=document.id,
+            event_type="DOCUMENT_SIGNED",
+            actor_type="SENDER",
+            actor_id=current_user.id,
+            actor_email=current_user.email,
+            request_meta=request_meta,
+            metadata={
+                "pre_certificate_sha256": pre_certificate_sha256,
+                "signed_sha256": signed_sha256,
+            },
+        )
+        db.commit()
+        committed = True
+    except SQLAlchemyError:
+        db.rollback()
+        if saved_signed_pdf and not committed:
+            _cleanup_saved_signature(storage, signed_storage_key)
+        raise
+    except HTTPException:
+        db.rollback()
+        if saved_signed_pdf and not committed:
+            _cleanup_saved_signature(storage, signed_storage_key)
+        raise
+    except (OSError, PdfStampingError, ValueError) as exc:
+        db.rollback()
+        if saved_signed_pdf and not committed:
+            _cleanup_saved_signature(storage, signed_storage_key)
+        logger.exception(
+            "Self-signing could not be completed",
+            extra={"document_id": str(document.id)},
+        )
+        raise HTTPException(
+            status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not complete the self-signature",
+        ) from exc
+
+    return SelfSignResponse(
+        document_id=document.id,
+        status=document.status,
+        pre_certificate_sha256=pre_certificate_sha256,
+        signed_sha256=signed_sha256,
+        file_url=f"/api/docs/{document.id}/file",
+        completed_at=completed_at,
     )

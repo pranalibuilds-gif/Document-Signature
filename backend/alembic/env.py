@@ -3,7 +3,7 @@ from __future__ import annotations
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, event, pool
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -43,6 +43,15 @@ def run_migrations_online() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
+    if connectable.dialect.name == "sqlite":
+        @event.listens_for(connectable, "connect")
+        def disable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA foreign_keys=OFF")
+            finally:
+                cursor.close()
+
     with connectable.connect() as connection:
         context.configure(
             connection=connection,
@@ -51,6 +60,16 @@ def run_migrations_online() -> None:
         )
         with context.begin_transaction():
             context.run_migrations()
+        if connection.dialect.name == "sqlite":
+            invalid_foreign_key = connection.exec_driver_sql(
+                "PRAGMA foreign_key_check"
+            ).first()
+            if invalid_foreign_key is not None:
+                raise RuntimeError(
+                    f"SQLite migration left an invalid foreign key: {invalid_foreign_key}"
+                )
+            connection.commit()
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
 
 
 if context.is_offline_mode():

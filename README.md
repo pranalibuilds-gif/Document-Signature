@@ -1,9 +1,10 @@
 # Papertrail — Document Signature Platform
 
-Papertrail is a full-stack electronic-signature MVP built with FastAPI and
-React. A sender uploads a PDF, places signature fields, and invites a recipient
-to sign or reject it through a secure link. The application stores documents
-privately, records workflow events, and produces a separately stored signed PDF.
+Papertrail is a full-stack document-signing platform built with FastAPI and
+React. A sender can upload a PDF, configure parallel or sequential multi-party
+routing, prepare fields for multiple recipients, or sign a document themselves.
+The application stores documents privately, records a chronological audit
+trail, and produces a separately stored final PDF with a completion certificate.
 
 > **Signature scope:** Papertrail applies a visual electronic-signature stamp
 > and verifies stored files with SHA-256 hashes. It does not create a
@@ -41,9 +42,11 @@ privately, records workflow events, and produces a separately stored signed PDF.
 ```
 
 The sender flow is: authenticate → upload a PDF → place normalized signature
-fields → dispatch an invitation. The guest flow loads the invitation through a
-token header, then completes or rejects it. A completed signing stores a
-separate signed PDF; the original upload is retained.
+fields → configure recipients and routing → dispatch invitations. The guest
+flow loads an invitation through a token header, then completes or declines it.
+Self-signing follows the draft studio flow and finalizes directly for the
+sender. A completed signing stores a separate final PDF; the original upload is
+retained.
 
 ## Capabilities and security
 
@@ -55,6 +58,24 @@ separate signed PDF; the original upload is retained.
   dispatch; the database stores its SHA-256 hash. The frontend removes the
   fragment from the address bar before using the token in the
   `X-Signing-Token` header.
+- **Multi-recipient routing:** Envelopes can route recipients in parallel or
+  in a gap-free sequential sequence. Sequential signers receive invitations
+  only when activated, and each stored intermediate PDF includes earlier
+  signatures.
+- **Recipient pause and recovery:** Guest decline marks the recipient
+  `DECLINED` and moves the envelope to `ACTION_REQUIRED`. Other active guest
+  signing is paused until the sender reissues the recipient or voids the
+  envelope.
+- **Sender lifecycle controls:** Pending and action-required envelopes can
+  receive manual reminders and be voided. Voiding revokes active links and
+  records the lifecycle action.
+- **Self-signing and signature input:** Authenticated senders can finalize a
+  draft without external recipients. Drawn, typed cursive, and uploaded
+  PNG/JPEG signatures are converted to signature images for visual stamping.
+- **Completion certificate:** Final multi-party and self-signed PDFs append a
+  system-generated completion page. It records envelope metadata, the
+  participants, and a two-stage SHA-256 integrity chain: the stamped
+  pre-certificate PDF digest and the final downloadable PDF digest.
 - **Idempotent viewing and single use:** Guest `GET` requests do not consume the
   invitation. Completion and rejection validate and revoke it; concurrent
   completion is serialized using row locking on PostgreSQL and an immediate
@@ -200,19 +221,34 @@ does not put the token in the API URL.
 | `GET` | `/api/docs` | Sender | List owned documents; optional `?status=` filter |
 | `GET` | `/api/docs/{document_id}` | Sender | Read owned document metadata |
 | `GET` | `/api/docs/{document_id}/file` | Sender | Stream a verified PDF; choose `?version=original` or `signed` |
+| `POST` | `/api/docs/{document_id}/self-sign` | Sender | Sign a draft in the studio and finalize it with a completion certificate |
+| `GET` | `/api/docs/{document_id}/recipients` | Sender | List recipients ordered by signing order |
+| `PUT` | `/api/docs/{document_id}/recipients` | Sender | Replace draft recipients and choose parallel or sequential routing |
 | `GET` | `/api/docs/{document_id}/fields` | Sender | List signature fields |
-| `PUT` | `/api/docs/{document_id}/fields` | Sender | Replace fields on a draft |
-| `POST` | `/api/docs/{document_id}/send` | Sender | Dispatch or re-dispatch an invitation |
+| `PUT` | `/api/docs/{document_id}/fields` | Sender | Replace draft fields and optionally assign each field to a recipient |
+| `POST` | `/api/docs/{document_id}/send` | Sender | Dispatch or re-dispatch saved recipients; legacy single-recipient payloads remain supported |
+| `POST` | `/api/docs/{document_id}/remind` | Sender | Rotate active pending-recipient links and send reminders |
+| `POST` | `/api/docs/{document_id}/void` | Sender | Void a pending or action-required envelope and revoke active links |
+| `POST` | `/api/docs/{document_id}/recipients/{recipient_id}/reissue` | Sender | Reissue an invitation after a recipient decline |
 | `GET` | `/api/audit/{document_id}` | Sender | Read the chronological audit history |
 | `GET` | `/api/public/sign` | Guest | Read invitation details and fields |
-| `GET` | `/api/public/sign/file` | Guest | Stream the verified original PDF |
-| `POST` | `/api/public/sign/complete` | Guest | Submit signature images and complete signing |
-| `POST` | `/api/public/sign/reject` | Guest | Reject with a reason |
+| `GET` | `/api/public/sign/file` | Guest | Stream the verified current PDF, including earlier sequential signatures |
+| `POST` | `/api/public/sign/complete` | Guest | Submit assigned signature images; advance routing and finalize with a certificate |
+| `POST` | `/api/public/sign/reject` | Guest | Decline with a reason and pause the envelope for sender action |
 
-The guest endpoints above require the signing-token header. Token-in-path
-compatibility routes are also retained, but the frontend uses header-based
-routes. Uploads are limited to 10 MiB; signature PNGs are limited to 500 KiB
-each.
+The guest endpoints above require the signing-token header; signing credentials
+are not accepted in guest URL paths. Uploads are limited to 10 MiB; signature
+PNGs are limited to 500 KiB each.
+
+For multi-recipient dispatch, save recipients first, assign at least one
+signature field to each recipient, and then send. Sequential routing requires
+signing orders to be the unique, contiguous sequence `1..N`; parallel routing
+normalizes every recipient's order to `1`.
+Finalized multi-party and self-signed PDFs append a certificate containing the
+original and stamped pre-certificate SHA-256 integrity checks and the signer
+event ledger. The final bundle SHA-256 integrity check is stored with the
+document metadata. These SHA-256 integrity checks are not certificate-backed
+PAdES/PKCS#7 signing and do not themselves provide PAdES signing guarantees.
 
 ## Tests
 

@@ -1,4 +1,7 @@
-export type DocumentStatus = 'DRAFT' | 'PENDING' | 'SIGNED' | 'REJECTED'
+export type DocumentStatus = 'DRAFT' | 'PENDING' | 'ACTION_REQUIRED' | 'SIGNED' | 'REJECTED' | 'VOIDED'
+export type RoutingMode = 'PARALLEL' | 'SEQUENTIAL'
+export type RecipientStatus = 'WAITING' | 'PENDING' | 'SIGNED' | 'DECLINED'
+export type DeliveryStatus = 'PENDING' | 'SENT' | 'FAILED'
 
 export interface User {
   id: string
@@ -20,6 +23,9 @@ export interface DocumentRecord {
   original_filename: string
   original_sha256: string
   signed_sha256: string | null
+  pre_certificate_sha256: string | null
+  routing_mode: RoutingMode
+  is_self_signed: boolean
   page_count: number
   file_size_bytes: number
   status: DocumentStatus
@@ -30,6 +36,7 @@ export interface DocumentRecord {
 }
 
 export interface SignatureFieldInput {
+  recipient_id?: string | null
   page_number: number
   x_norm: number
   y_norm: number
@@ -43,6 +50,57 @@ export interface SignatureField extends SignatureFieldInput {
   id: string
   document_id: string
   created_at: string
+}
+
+export interface DocumentRecipient {
+  id: string
+  document_id: string
+  name: string
+  email: string
+  signing_order: number
+  status: RecipientStatus
+  decline_reason: string | null
+  signed_at: string | null
+  created_at: string
+}
+
+export interface RecipientInput {
+  name: string
+  email: string
+  signing_order: number
+}
+
+export interface RecipientDispatchResult {
+  recipient_id: string
+  recipient_name: string
+  recipient_email: string
+  signing_order: number
+  status: RecipientStatus
+  delivery_status: DeliveryStatus
+  last_delivery_error: string | null
+  expires_at: string
+  signing_url: string
+}
+
+export interface ReminderResponse {
+  document_id: string
+  status: DocumentStatus
+  dispatched_recipients: RecipientDispatchResult[]
+}
+
+export interface VoidDocumentResponse {
+  document_id: string
+  status: DocumentStatus
+  reason: string | null
+}
+
+export interface SelfSignResponse {
+  document_id: string
+  status: DocumentStatus
+  pre_certificate_sha256: string
+  signed_sha256: string
+  file_url: string
+  completed_at: string
 }
 
 export interface AuditEvent {

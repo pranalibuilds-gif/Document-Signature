@@ -10,7 +10,6 @@ from io import BytesIO
 from PIL import Image, UnidentifiedImageError
 from pydantic import (
     BaseModel,
-    ConfigDict,
     EmailStr,
     Field,
     field_validator,
@@ -108,6 +107,7 @@ class CompleteSigningResponse(BaseModel):
     document_id: uuid.UUID
     status: DocumentStatus
     signed_sha256: str
+    pre_certificate_sha256: str | None = None
     completed_at: datetime
 
 
@@ -124,4 +124,5 @@ class RejectSigningResponse(BaseModel):
     document_id: uuid.UUID
     status: DocumentStatus
     rejection_reason: str
-    completed_at: datetime
+    declined_at: datetime
+    completed_at: datetime | None

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
-import type { AuditEvent, DocumentRecord, DocumentStatus } from '../api/types'
+import type { AuditEvent, DocumentRecipient, DocumentRecord, DocumentStatus } from '../api/types'
 import { UploadModal } from '../components/UploadModal'
 
 const filters: { label: string; value: string }[] = [
@@ -10,6 +10,8 @@ const filters: { label: string; value: string }[] = [
   { label: 'Waiting for signature', value: 'PENDING' },
   { label: 'Completed', value: 'SIGNED' },
   { label: 'Declined', value: 'REJECTED' },
+  { label: 'Action required', value: 'ACTION_REQUIRED' },
+  { label: 'Voided', value: 'VOIDED' },
 ]
 
 const statusLabels: Record<DocumentStatus, string> = {
@@ -17,6 +19,8 @@ const statusLabels: Record<DocumentStatus, string> = {
   PENDING: 'Awaiting signature',
   SIGNED: 'Signed',
   REJECTED: 'Declined',
+  ACTION_REQUIRED: 'Action required',
+  VOIDED: 'Voided',
 }
 
 function formatDate(value: string) {
@@ -46,6 +50,10 @@ export function Dashboard() {
   const [documents, setDocuments] = useState<DocumentRecord[]>([])
   const [selected, setSelected] = useState<DocumentRecord | null>(null)
   const [audit, setAudit] = useState<AuditEvent[]>([])
+  const [recipients, setRecipients] = useState<DocumentRecipient[]>([])
+  const [recipientAction, setRecipientAction] = useState<{ id: string; name: string; email: string } | null>(null)
+  const [voidReason, setVoidReason] = useState('')
+  const [controlsBusy, setControlsBusy] = useState(false)
   const [filter, setFilter] = useState('')
   const [refreshKey, setRefreshKey] = useState(0)
   const [showUpload, setShowUpload] = useState(false)
@@ -86,6 +94,7 @@ export function Dashboard() {
           setAuditError('')
         }
       })
+    api.getRecipients(selectedId).then(setRecipients).catch(() => setRecipients([]))
       .catch((reason: unknown) => {
         if (active) setAuditError(reason instanceof Error ? reason.message : 'Could not load the audit trail.')
       })
@@ -122,6 +131,27 @@ export function Dashboard() {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not download the signed PDF.')
     }
+  }
+
+  async function remind() {
+    if (!selected) return
+    setControlsBusy(true); setError('')
+    try { await api.remindDocument(selected.id); setRefreshKey((key)=>key+1) } catch(reason) { setError(reason instanceof Error ? reason.message : 'Could not send reminder') } finally { setControlsBusy(false) }
+  }
+
+  async function voidDocument() {
+    if (!selected) return
+    setControlsBusy(true); setError('')
+    try { await api.voidDocument(selected.id, voidReason); setRefreshKey((key)=>key+1); setVoidReason('') } catch(reason) { setError(reason instanceof Error ? reason.message : 'Could not void document') } finally { setControlsBusy(false) }
+  }
+
+  async function reissue() {
+    if (!selected || !recipientAction) return
+    setControlsBusy(true); setError('')
+    try {
+      await api.reissueRecipient(selected.id, recipientAction.id, { name: recipientAction.name, email: recipientAction.email })
+      setRecipientAction(null); setRefreshKey((key)=>key+1)
+    } catch(reason) { setError(reason instanceof Error ? reason.message : 'Could not reissue recipient') } finally { setControlsBusy(false) }
   }
 
   return (
@@ -214,15 +244,40 @@ export function Dashboard() {
                   <p>{selected.rejection_reason}</p>
                 </div>
               )}
+              <div className="envelope-meta">
+                <div><span>Routing</span><strong>{selected.routing_mode}</strong></div>
+                <div><span>Signing mode</span><strong>{selected.is_self_signed ? 'Self-signed' : 'Recipients'}</strong></div>
+              </div>
+              {recipients.length > 0 && (
+                <div className="recipient-dashboard-list">
+                  <h3>Recipients</h3>
+                  {recipients.map((recipient) => (
+                    <div className="recipient-dashboard-row" key={recipient.id}>
+                      <div><strong>{recipient.name}</strong><small>{recipient.email}</small></div>
+                      <span className={`recipient-status recipient-${recipient.status.toLowerCase()}`}>{recipient.status}</span>
+                      {recipient.status === 'DECLINED' && recipient.decline_reason && <p>{recipient.decline_reason}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {(selected.status === 'PENDING' || selected.status === 'ACTION_REQUIRED') && (
+                <div className="control-actions">
+                  {selected.status === 'PENDING' && <button className="button button-secondary button-full" disabled={controlsBusy} onClick={()=>void remind()}>Send reminder</button>}
+                  {selected.status === 'ACTION_REQUIRED' && recipients.filter((recipient)=>recipient.status==='DECLINED').map((recipient)=><button key={recipient.id} className="button button-primary button-full" disabled={controlsBusy} onClick={()=>setRecipientAction({id:recipient.id,name:recipient.name,email:recipient.email})}>Reissue {recipient.name}</button>)}
+                  <div className="void-control"><input className="text-input" value={voidReason} onChange={(event)=>setVoidReason(event.target.value)} placeholder="Optional void reason"/><button className="button button-danger button-full" disabled={controlsBusy} onClick={()=>void voidDocument()}>Void document</button></div>
+                </div>
+              )}
               {selected.status === 'DRAFT' && (
                 <Link className="button button-primary button-full" to={`/docs/${selected.id}/prepare`}>
                   Prepare document <span aria-hidden="true">→</span>
                 </Link>
               )}
               {selected.status === 'SIGNED' && (
-                <button className="button button-secondary button-full" onClick={() => void downloadSignedDocument(selected)}>
-                  Download signed PDF <span aria-hidden="true">↓</span>
-                </button>
+                <>
+                  {selected.pre_certificate_sha256 && <div className="hash-block"><span>Pre-certificate SHA-256</span><code>{selected.pre_certificate_sha256}</code></div>}
+                  {selected.signed_sha256 && <div className="hash-block"><span>Final SHA-256</span><code>{selected.signed_sha256}</code></div>}
+                  <button className="button button-secondary button-full" onClick={() => void downloadSignedDocument(selected)}>Download signed PDF <span aria-hidden="true">↓</span></button>
+                </>
               )}
               <div className="audit-section">
                 <div className="section-title-row">
@@ -258,6 +313,9 @@ export function Dashboard() {
         </aside>
       </div>
       {showUpload && <UploadModal onClose={() => setShowUpload(false)} onUploaded={onUploaded} />}
+      {recipientAction && (
+        <div className="modal-backdrop"><section className="modal-card" role="dialog" aria-modal="true"><h2>Reissue recipient</h2><label className="field-label">Name</label><input className="text-input" value={recipientAction.name} onChange={(event)=>setRecipientAction({...recipientAction,name:event.target.value})}/><label className="field-label">Email</label><input className="text-input" type="email" value={recipientAction.email} onChange={(event)=>setRecipientAction({...recipientAction,email:event.target.value})}/><div className="modal-actions"><button className="button button-quiet" onClick={()=>setRecipientAction(null)}>Cancel</button><button className="button button-primary" disabled={controlsBusy} onClick={()=>void reissue()}>Reissue</button></div></section></div>
+      )}
     </>
   )
 }

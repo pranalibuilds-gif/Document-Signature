@@ -29,6 +29,12 @@ class SignatureField(Base):
         nullable=False,
         index=True,
     )
+    recipient_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("document_recipients.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     page_number: Mapped[int] = mapped_column(nullable=False)
     x_norm: Mapped[float] = mapped_column(Float, nullable=False)
     y_norm: Mapped[float] = mapped_column(Float, nullable=False)
@@ -41,6 +47,10 @@ class SignatureField(Base):
     )
 
     document: Mapped[Document] = relationship(back_populates="signature_fields")
+    recipient: Mapped[DocumentRecipient | None] = relationship(
+        back_populates="signature_fields"
+    )
 
 
+from app.models.document_recipient import DocumentRecipient
 from app.models.document import Document

@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -5,13 +7,22 @@ from sqlalchemy.orm import Session
 from app.core.database import create_database_engine
 from sqlalchemy import DateTime
 
-from app.models import Base, Document, SignatureField, User
+from app.models import (
+    Base,
+    Document,
+    DocumentRecipient,
+    RecipientStatus,
+    SignatureField,
+    SigningToken,
+    User,
+)
 
 
 def test_core_tables_are_registered_for_migrations() -> None:
     assert set(Base.metadata.tables) == {
         "users",
         "documents",
+        "document_recipients",
         "signature_fields",
         "signing_tokens",
         "audit_logs",
@@ -107,5 +118,84 @@ def test_sqlite_restricts_user_deletion_when_documents_exist() -> None:
             session.execute(User.__table__.delete().where(User.id == user_id))
             session.commit()
         session.rollback()
+
+    engine.dispose()
+
+
+def test_document_recipient_constraints_and_cascades() -> None:
+    engine = create_database_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        user = User(name="Alice", email="alice@example.com", password_hash="hash")
+        document = Document(
+            owner=user,
+            title="Agreement",
+            original_filename="agreement.pdf",
+            original_storage_key="original.pdf",
+            original_sha256="a" * 64,
+            page_count=1,
+            file_size_bytes=100,
+        )
+        recipient = DocumentRecipient(
+            document=document,
+            name="Bob",
+            email="bob@example.com",
+            status=RecipientStatus.PENDING,
+        )
+        field = SignatureField(
+            document=document,
+            recipient=recipient,
+            page_number=1,
+            x_norm=0.1,
+            y_norm=0.1,
+            width_norm=0.3,
+            height_norm=0.1,
+        )
+        token = SigningToken(
+            document=document,
+            recipient=recipient,
+            recipient_name="Bob",
+            recipient_email="bob@example.com",
+            token_hash="b" * 64,
+            expires_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
+        )
+        session.add_all([user, document, recipient, field, token])
+        session.commit()
+        recipient_id = recipient.id
+        field_id = field.id
+        token_id = token.id
+
+        with pytest.raises(IntegrityError):
+            session.add(
+                DocumentRecipient(
+                    document_id=document.id,
+                    name="Duplicate",
+                    email="bob@example.com",
+                )
+            )
+            session.commit()
+        session.rollback()
+
+        with pytest.raises(IntegrityError):
+            session.add(
+                DocumentRecipient(
+                    document_id=document.id,
+                    name="Invalid",
+                    email="invalid@example.com",
+                    signing_order=0,
+                )
+            )
+            session.commit()
+        session.rollback()
+
+        session.execute(
+            DocumentRecipient.__table__.delete().where(
+                DocumentRecipient.id == recipient_id
+            )
+        )
+        session.commit()
+        session.expire_all()
+        assert session.get(SignatureField, field_id) is None
+        assert session.get(SigningToken, token_id) is None
 
     engine.dispose()

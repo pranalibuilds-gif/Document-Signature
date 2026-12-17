@@ -154,17 +154,18 @@ def test_guest_can_view_document_without_consuming_link(
     client, sessions, _ = signing_context
     document_id, field_id, raw_token = _prepare_signing_link(client)
 
+    headers = {"X-Signing-Token": raw_token}
     first_view = client.get(
-        f"/api/public/sign/{raw_token}",
-        headers={"user-agent": "guest-reviewer"},
+        "/api/public/sign",
+        headers={**headers, "user-agent": "guest-reviewer"},
     )
-    second_view = client.get(f"/api/public/sign/{raw_token}")
+    second_view = client.get("/api/public/sign", headers=headers)
 
     assert first_view.status_code == second_view.status_code == 200
     assert first_view.json()["title"] == "agreement"
     assert first_view.json()["recipient_email"] == "guest@example.com"
     assert first_view.json()["fields"][0]["id"] == field_id
-    assert first_view.json()["file_url"] == f"/api/public/sign/{raw_token}/file"
+    assert first_view.json()["file_url"] == "/api/public/sign/file"
     with sessions() as db:
         token = db.scalar(
             select(SigningToken).where(
@@ -242,11 +243,11 @@ def test_guest_header_route_can_reject_document(
     )
 
     assert response.status_code == 200
-    assert response.json()["status"] == "REJECTED"
+    assert response.json()["status"] == "ACTION_REQUIRED"
     with sessions() as db:
         document = db.get(Document, uuid.UUID(document_id))
     assert document is not None
-    assert document.status == DocumentStatus.REJECTED
+    assert document.status == DocumentStatus.ACTION_REQUIRED
 
 
 @pytest.mark.parametrize("invalid_state", ["expired", "revoked", "used"])
@@ -271,7 +272,10 @@ def test_guest_cannot_view_inactive_link(
             token.used_at = datetime.now(timezone.utc)
         db.commit()
 
-    response = client.get(f"/api/public/sign/{raw_token}")
+    response = client.get(
+        "/api/public/sign",
+        headers={"X-Signing-Token": raw_token},
+    )
 
     assert response.status_code == 410
 
@@ -282,7 +286,10 @@ def test_guest_file_endpoint_returns_original_pdf(
     client, _, _ = signing_context
     _, _, raw_token = _prepare_signing_link(client)
 
-    response = client.get(f"/api/public/sign/{raw_token}/file")
+    response = client.get(
+        "/api/public/sign/file",
+        headers={"X-Signing-Token": raw_token},
+    )
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/pdf"
@@ -297,8 +304,11 @@ def test_guest_completion_stamps_and_persists_signed_pdf(
     signature_image = _make_png_data_uri()
 
     response = client.post(
-        f"/api/public/sign/{raw_token}/complete",
-        headers={"user-agent": "guest-signer"},
+        "/api/public/sign/complete",
+        headers={
+            "X-Signing-Token": raw_token,
+            "user-agent": "guest-signer",
+        },
         json={
             "signatures": [
                 {
@@ -347,13 +357,17 @@ def test_guest_rejection_persists_reason_and_revokes_link(
     document_id, _, raw_token = _prepare_signing_link(client)
 
     response = client.post(
-        f"/api/public/sign/{raw_token}/reject",
-        headers={"user-agent": "guest-reviewer"},
+        "/api/public/sign/reject",
+        headers={
+            "X-Signing-Token": raw_token,
+            "user-agent": "guest-reviewer",
+        },
         json={"reason": "  Incorrect terms  "},
     )
 
     assert response.status_code == 200
     assert response.json()["rejection_reason"] == "Incorrect terms"
+    assert response.json()["status"] == "ACTION_REQUIRED"
     with sessions() as db:
         document = db.get(Document, uuid.UUID(document_id))
         token = db.scalar(
@@ -364,11 +378,11 @@ def test_guest_rejection_persists_reason_and_revokes_link(
         event = db.scalar(
             select(AuditLog)
             .where(AuditLog.document_id == uuid.UUID(document_id))
-            .where(AuditLog.event_type == "DOCUMENT_REJECTED")
+            .where(AuditLog.event_type == "DOCUMENT_DECLINED")
         )
 
     assert document is not None
-    assert document.status == DocumentStatus.REJECTED
+    assert document.status == DocumentStatus.ACTION_REQUIRED
     assert document.rejection_reason == "Incorrect terms"
     assert token is not None and token.revoked_at is not None
     assert token.used_at is not None
@@ -390,11 +404,13 @@ def test_signing_link_cannot_be_submitted_twice(
     }
 
     first_response = client.post(
-        f"/api/public/sign/{raw_token}/complete",
+        "/api/public/sign/complete",
+        headers={"X-Signing-Token": raw_token},
         json=payload,
     )
     second_response = client.post(
-        f"/api/public/sign/{raw_token}/complete",
+        "/api/public/sign/complete",
+        headers={"X-Signing-Token": raw_token},
         json=payload,
     )
 
@@ -462,13 +478,15 @@ def test_concurrent_completion_is_serialized(
         with ThreadPoolExecutor(max_workers=2) as executor:
             first = executor.submit(
                 client.post,
-                f"/api/public/sign/{raw_token}/complete",
+                "/api/public/sign/complete",
+                headers={"X-Signing-Token": raw_token},
                 json=payload,
             )
             assert stamp_started.wait(timeout=5)
             second = executor.submit(
                 second_client.post,
-                f"/api/public/sign/{raw_token}/complete",
+                "/api/public/sign/complete",
+                headers={"X-Signing-Token": raw_token},
                 json=payload,
             )
             try:
@@ -488,9 +506,16 @@ def test_completion_requires_every_required_field(
     client, sessions, _ = signing_context
     document_id, field_id, raw_token = _prepare_signing_link(client)
     with sessions() as db:
+        token = db.scalar(
+            select(SigningToken).where(
+                SigningToken.token_hash == hash_signing_token(raw_token)
+            )
+        )
+        assert token is not None
         db.add(
             SignatureField(
                 document_id=uuid.UUID(document_id),
+                recipient_id=token.recipient_id,
                 page_number=1,
                 x_norm=0.1,
                 y_norm=0.1,
@@ -502,7 +527,8 @@ def test_completion_requires_every_required_field(
         )
         db.commit()
     response = client.post(
-        f"/api/public/sign/{raw_token}/complete",
+        "/api/public/sign/complete",
+        headers={"X-Signing-Token": raw_token},
         json={
             "signatures": [
                 {
@@ -523,7 +549,8 @@ def test_signature_image_must_be_a_valid_png(
     _, field_id, raw_token = _prepare_signing_link(client)
 
     response = client.post(
-        f"/api/public/sign/{raw_token}/complete",
+        "/api/public/sign/complete",
+        headers={"X-Signing-Token": raw_token},
         json={
             "signatures": [
                 {

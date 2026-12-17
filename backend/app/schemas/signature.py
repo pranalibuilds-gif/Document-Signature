@@ -3,13 +3,22 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 
-from app.models.document import DocumentStatus
+from app.models.document import DocumentStatus, RoutingMode
 from app.models.signing_token import DeliveryStatus
+from app.schemas.recipient import RecipientInput
 
 
 class SignatureFieldInput(BaseModel):
+    recipient_id: uuid.UUID | None = None
     page_number: int = Field(ge=1)
     x_norm: float = Field(ge=0.0, lt=1.0)
     y_norm: float = Field(ge=0.0, lt=1.0)
@@ -41,6 +50,7 @@ class SignatureFieldResponse(BaseModel):
 
     id: uuid.UUID
     document_id: uuid.UUID
+    recipient_id: uuid.UUID | None
     page_number: int
     x_norm: float
     y_norm: float
@@ -52,8 +62,12 @@ class SignatureFieldResponse(BaseModel):
 
 
 class SendDocumentRequest(BaseModel):
-    recipient_name: str = Field(min_length=1, max_length=120)
-    recipient_email: EmailStr
+    recipient_name: str | None = Field(default=None, min_length=1, max_length=120)
+    recipient_email: EmailStr | None = None
+    recipients: list[RecipientInput] | None = Field(
+        default=None, min_length=1, max_length=20
+    )
+    routing_mode: RoutingMode | None = None
 
     @field_validator("recipient_name", mode="before")
     @classmethod
@@ -64,6 +78,16 @@ class SendDocumentRequest(BaseModel):
     @classmethod
     def normalize_recipient_email(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def require_legacy_recipient_pair(self) -> SendDocumentRequest:
+        if (self.recipient_name is None) != (self.recipient_email is None):
+            raise ValueError("recipient_name and recipient_email must be provided together")
+        if self.recipients is not None:
+            emails = [str(recipient.email).lower() for recipient in self.recipients]
+            if len(set(emails)) != len(emails):
+                raise ValueError("Recipient emails must be unique within a document")
+        return self
 
 
 class SendDocumentResponse(BaseModel):
