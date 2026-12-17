@@ -1,13 +1,25 @@
 from __future__ import annotations
 
 import uuid
+import enum
 from datetime import datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, String, func
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum, Float, ForeignKey, JSON, String, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
 from app.core.database import Base
+
+
+class FieldType(str, enum.Enum):
+    SIGNATURE = "SIGNATURE"
+    INITIALS = "INITIALS"
+    DATE_SIGNED = "DATE_SIGNED"
+    FULL_NAME = "FULL_NAME"
+    EMAIL = "EMAIL"
+    TEXT = "TEXT"
+    CHECKBOX = "CHECKBOX"
 
 
 class SignatureField(Base):
@@ -35,6 +47,19 @@ class SignatureField(Base):
         nullable=True,
         index=True,
     )
+    field_type: Mapped[FieldType] = mapped_column(
+        Enum(
+            FieldType,
+            name="field_type",
+            native_enum=False,
+            create_constraint=True,
+            values_callable=lambda enum_class: [member.value for member in enum_class],
+        ),
+        nullable=False,
+        default=FieldType.SIGNATURE,
+        server_default=FieldType.SIGNATURE.value,
+    )
+    validation_config = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     page_number: Mapped[int] = mapped_column(nullable=False)
     x_norm: Mapped[float] = mapped_column(Float, nullable=False)
     y_norm: Mapped[float] = mapped_column(Float, nullable=False)

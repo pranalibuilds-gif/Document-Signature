@@ -6,6 +6,10 @@ import { Register } from './pages/Register'
 import { PrepareDocument } from './pages/PrepareDocument'
 import { Dashboard } from './pages/Dashboard'
 import { GuestSignView } from './pages/GuestSignView'
+import { Templates } from './pages/Templates'
+import { BulkSend } from './pages/BulkSend'
+import { Webhooks } from './pages/Webhooks'
+import { VerifyDocument } from './pages/VerifyDocument'
 
 function ProtectedRoutes() {
   const { user, loading } = useAuth()
@@ -23,11 +27,15 @@ export default function App() {
     <>
       <Routes>
         <Route path="/sign" element={<GuestSignView />} />
+        <Route path="/verify" element={<VerifyDocument />} />
         <Route path="/login" element={user ? <Navigate to="/dashboard" replace /> : <Login />} />
         <Route path="/register" element={user ? <Navigate to="/dashboard" replace /> : <Register />} />
         <Route element={<ProtectedRoutes />}>
           <Route path="/dashboard" element={<Dashboard />} />
           <Route path="/docs/:id/prepare" element={<PrepareDocument />} />
+          <Route path="/templates" element={<Templates />} />
+          <Route path="/bulk-send" element={<BulkSend />} />
+          <Route path="/webhooks" element={<Webhooks />} />
         </Route>
         <Route path="*" element={<Navigate to={user ? '/dashboard' : '/login'} replace />} />
       </Routes>

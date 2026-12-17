@@ -14,11 +14,14 @@ from pydantic import (
 
 from app.models.document import DocumentStatus, RoutingMode
 from app.models.signing_token import DeliveryStatus
+from app.models.signature_field import FieldType
 from app.schemas.recipient import RecipientInput
 
 
 class SignatureFieldInput(BaseModel):
     recipient_id: uuid.UUID | None = None
+    field_type: FieldType = FieldType.SIGNATURE
+    validation_config: dict[str, object] | None = None
     page_number: int = Field(ge=1)
     x_norm: float = Field(ge=0.0, lt=1.0)
     y_norm: float = Field(ge=0.0, lt=1.0)
@@ -51,6 +54,8 @@ class SignatureFieldResponse(BaseModel):
     id: uuid.UUID
     document_id: uuid.UUID
     recipient_id: uuid.UUID | None
+    field_type: FieldType = FieldType.SIGNATURE
+    validation_config: dict[str, object] | None = None
     page_number: int
     x_norm: float
     y_norm: float

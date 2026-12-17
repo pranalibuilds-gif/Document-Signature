@@ -43,6 +43,14 @@ class Settings(BaseSettings):
     email_backend: Literal["console", "resend"] = "console"
     email_from_address: str = "noreply@example.com"
     resend_api_key: SecretStr | None = None
+    reminder_window_hours: int = Field(default=24, ge=1, le=720)
+    reminder_cooldown_hours: int = Field(default=24, ge=1, le=720)
+    max_reminders: int = Field(default=3, ge=1, le=20)
+    rate_limit_enabled: bool = False
+    auth_rate_limit: int = Field(default=20, ge=1, le=1000)
+    auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
+    public_rate_limit: int = Field(default=60, ge=1, le=1000)
+    public_rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
 
     @field_validator(
         "migration_database_url",

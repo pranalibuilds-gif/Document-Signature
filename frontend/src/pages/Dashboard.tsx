@@ -12,6 +12,7 @@ const filters: { label: string; value: string }[] = [
   { label: 'Declined', value: 'REJECTED' },
   { label: 'Action required', value: 'ACTION_REQUIRED' },
   { label: 'Voided', value: 'VOIDED' },
+  { label: 'Expired', value: 'EXPIRED' },
 ]
 
 const statusLabels: Record<DocumentStatus, string> = {
@@ -21,6 +22,7 @@ const statusLabels: Record<DocumentStatus, string> = {
   REJECTED: 'Declined',
   ACTION_REQUIRED: 'Action required',
   VOIDED: 'Voided',
+  EXPIRED: 'Expired',
 }
 
 function formatDate(value: string) {
@@ -130,6 +132,20 @@ export function Dashboard() {
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not download the signed PDF.')
+    }
+  }
+
+  async function exportAudit(document: DocumentRecord, format: 'json' | 'csv') {
+    try {
+      const exportResult = await api.exportAuditTrail(document.id, format)
+      const url = URL.createObjectURL(exportResult.blob)
+      const anchor = window.document.createElement('a')
+      anchor.href = url
+      anchor.download = exportResult.filename
+      anchor.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not export audit trail')
     }
   }
 
@@ -278,6 +294,12 @@ export function Dashboard() {
                   {selected.signed_sha256 && <div className="hash-block"><span>Final SHA-256</span><code>{selected.signed_sha256}</code></div>}
                   <button className="button button-secondary button-full" onClick={() => void downloadSignedDocument(selected)}>Download signed PDF <span aria-hidden="true">↓</span></button>
                 </>
+              )}
+              {selected && (
+                <div className="control-actions">
+                  <button className="button button-secondary button-full" onClick={() => void exportAudit(selected, 'json')}>Export audit JSON</button>
+                  <button className="button button-secondary button-full" onClick={() => void exportAudit(selected, 'csv')}>Export audit CSV</button>
+                </div>
               )}
               <div className="audit-section">
                 <div className="section-title-row">

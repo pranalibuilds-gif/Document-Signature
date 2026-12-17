@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Document, Page, pdfjs } from 'react-pdf'
 import { Link } from 'react-router-dom'
 import { api } from '../api/client'
-import type { GuestDocument } from '../api/types'
+import type { GuestDocument, RichFieldSubmission } from '../api/types'
 import { SignaturePad } from '../components/SignaturePad'
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL(
@@ -20,6 +20,8 @@ export function GuestSignView() {
   const viewerRef = useRef<HTMLDivElement>(null)
   const [signingFieldId, setSigningFieldId] = useState<string | null>(null)
   const [signatures, setSignatures] = useState<Record<string, string>>({})
+  const [textValues, setTextValues] = useState<Record<string, string>>({})
+  const [checkboxValues, setCheckboxValues] = useState<Record<string, boolean>>({})
   const [reason, setReason] = useState('')
   const [loading, setLoading] = useState(() =>
     Boolean(new URLSearchParams(window.location.hash.slice(1)).get('token')),
@@ -78,17 +80,33 @@ export function GuestSignView() {
     () => guestDocument?.fields.filter((field) => field.required) ?? [],
     [guestDocument],
   )
-  const unsignedRequiredCount = requiredFields.filter((field) => !signatures[field.id]).length
+  const unsignedRequiredCount = requiredFields.filter((field) => {
+    const fieldType = field.field_type ?? 'SIGNATURE'
+    if (fieldType === 'TEXT') return !textValues[field.id]?.trim()
+    if (fieldType === 'CHECKBOX') return checkboxValues[field.id] !== true
+    if (fieldType === 'DATE_SIGNED' || fieldType === 'FULL_NAME' || fieldType === 'EMAIL') return false
+    return !signatures[field.id]
+  }).length
 
   async function submitSignature() {
     if (!tokenRef.current || !guestDocument || unsignedRequiredCount > 0) return
     setBusy(true)
     setError('')
     try {
-      await api.completeSigning(tokenRef.current, Object.entries(signatures).map(([field_id, signature_image_base64]) => ({
-        field_id,
-        signature_image_base64,
-      })))
+      const submissions: RichFieldSubmission[] = []
+      for (const field of guestDocument.fields ?? []) {
+        const fieldType = field.field_type ?? 'SIGNATURE'
+        if (fieldType === 'SIGNATURE' || fieldType === 'INITIALS') {
+          if (signatures[field.id]) submissions.push({ field_id: field.id, signature_image_base64: signatures[field.id] })
+        }
+        if (fieldType === 'TEXT') {
+          if (textValues[field.id] !== undefined) submissions.push({ field_id: field.id, value_text: textValues[field.id] })
+        }
+        if (fieldType === 'CHECKBOX') {
+          if (checkboxValues[field.id] !== undefined) submissions.push({ field_id: field.id, value_bool: checkboxValues[field.id] })
+        }
+      }
+      await api.completeSigning(tokenRef.current, submissions)
       setComplete(true)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Could not submit your signature.')
@@ -176,6 +194,9 @@ export function GuestSignView() {
                         <Page pageNumber={index + 1} width={viewerWidth} renderTextLayer={false} renderAnnotationLayer={false} />
                         <div className="field-overlay">
                           {guestDocument.fields.filter((field) => field.page_number === index + 1).map((field) => (
+                            field.field_type === 'DATE_SIGNED' || field.field_type === 'FULL_NAME' || field.field_type === 'EMAIL' ? (
+                              <div className="signature-field guest-signature-field" key={field.id} style={{ left: `${field.x_norm * 100}%`, top: `${field.y_norm * 100}%`, width: `${field.width_norm * 100}%`, height: `${field.height_norm * 100}%` }}><span>{field.field_type}</span></div>
+                            ) :
                             <button
                               className={`signature-field guest-signature-field ${signatures[field.id] ? 'signature-field-done' : ''}`}
                               key={field.id}
@@ -187,7 +208,7 @@ export function GuestSignView() {
                               }}
                               onClick={() => setSigningFieldId(field.id)}
                             >
-                              <span>{signatures[field.id] ? 'Signed ✓' : `✎ ${field.label}`}</span>
+                              <span>{field.field_type === 'TEXT' ? (textValues[field.id] || field.label) : field.field_type === 'CHECKBOX' ? (checkboxValues[field.id] ? 'Checked ✓' : field.label) : signatures[field.id] ? 'Signed ✓' : `✎ ${field.label}`}</span>
                               {signatures[field.id] && <img src={signatures[field.id]} alt="Your signature" />}
                             </button>
                           ))}
@@ -208,15 +229,16 @@ export function GuestSignView() {
               <ul className="guest-field-list">
                 {guestDocument.fields.map((field) => (
                   <li key={field.id}>
-                    <span className={`field-check ${signatures[field.id] ? 'field-check-done' : ''}`}>{signatures[field.id] ? '✓' : ''}</span>
+                    <span className={`field-check ${signatures[field.id] || textValues[field.id] || checkboxValues[field.id] ? 'field-check-done' : ''}`}>{signatures[field.id] || textValues[field.id] || checkboxValues[field.id] ? '✓' : ''}</span>
                     <span>{field.label}<small>Page {field.page_number} · {field.required ? 'Required' : 'Optional'}</small></span>
-                    <button className="text-button" onClick={() => setSigningFieldId(field.id)}>
-                      {signatures[field.id] ? 'Redo' : 'Sign'}
-                    </button>
+                    {(field.field_type === 'TEXT') ? <input className="text-input" maxLength={typeof field.validation_config?.max_length === 'number' ? field.validation_config.max_length : undefined} value={textValues[field.id] ?? ''} onChange={(event) => setTextValues((current) => ({ ...current, [field.id]: event.target.value }))} /> :
+                      (field.field_type === 'CHECKBOX') ? <input type="checkbox" checked={checkboxValues[field.id] ?? false} onChange={(event) => setCheckboxValues((current) => ({ ...current, [field.id]: event.target.checked }))} /> :
+                      (field.field_type === 'DATE_SIGNED' || field.field_type === 'FULL_NAME' || field.field_type === 'EMAIL') ? <small>Server populated</small> :
+                      <button className="text-button" onClick={() => setSigningFieldId(field.id)}>{signatures[field.id] ? 'Redo' : 'Sign'}</button>}
                   </li>
                 ))}
               </ul>
-              <button className="button button-primary button-full" disabled={busy || unsignedRequiredCount > 0 || Object.keys(signatures).length === 0} onClick={() => void submitSignature()}>
+              <button className="button button-primary button-full" disabled={busy || unsignedRequiredCount > 0} onClick={() => void submitSignature()}>
                 {busy ? 'Submitting…' : 'Finish signing'}
               </button>
               {unsignedRequiredCount > 0 && <p className="form-hint">{unsignedRequiredCount} required {unsignedRequiredCount === 1 ? 'field' : 'fields'} remaining</p>}

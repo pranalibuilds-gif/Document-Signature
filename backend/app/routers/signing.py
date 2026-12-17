@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.rate_limit import rate_limit_dependency
 from app.core.database import get_db
 from app.core.security import generate_signing_token, hash_signing_token
 from app.models import (
@@ -21,6 +22,8 @@ from app.models import (
     Document,
     DocumentRecipient,
     DocumentStatus,
+    FieldSubmission,
+    FieldType,
     RecipientStatus,
     RoutingMode,
     SignatureField,
@@ -50,10 +53,16 @@ from app.services.pdf_service import (
     stamp_signatures_on_pdf,
 )
 from app.services.storage_service import StorageBackend, get_storage_service
+from app.services.webhook_service import enqueue_webhook_event
 from app.utils.request_meta import RequestMeta, get_request_meta
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/public/sign", tags=["public signing"])
+signing_rate_limit = rate_limit_dependency(
+    "public-sign",
+    settings.public_rate_limit if settings.rate_limit_enabled and settings.environment != "test" else 0,
+    settings.public_rate_limit_window_seconds,
+)
 
 
 def _not_found() -> HTTPException:
@@ -79,6 +88,7 @@ def view_signing_document_with_header(
     raw_token: str = Depends(_get_header_signing_token),
     db: Session = Depends(get_db),
     request_meta: RequestMeta = Depends(get_request_meta),
+    _rate_limit: None = Depends(signing_rate_limit),
 ) -> GuestDocumentResponse:
     return view_signing_document(raw_token, db, request_meta).model_copy(
         update={"file_url": "/api/public/sign/file"}
@@ -91,6 +101,7 @@ def view_original_pdf_with_header(
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage_service),
     request_meta: RequestMeta = Depends(get_request_meta),
+    _rate_limit: None = Depends(signing_rate_limit),
 ) -> Response:
     return view_original_pdf(raw_token, db, storage, request_meta)
 
@@ -103,6 +114,7 @@ def complete_signing_with_header(
     storage: StorageBackend = Depends(get_storage_service),
     email_service: EmailBackend = Depends(get_email_service),
     request_meta: RequestMeta = Depends(get_request_meta),
+    _rate_limit: None = Depends(signing_rate_limit),
 ) -> CompleteSigningResponse:
     return complete_signing(
         raw_token,
@@ -120,6 +132,7 @@ def reject_signing_with_header(
     raw_token: str = Depends(_get_header_signing_token),
     db: Session = Depends(get_db),
     request_meta: RequestMeta = Depends(get_request_meta),
+    _rate_limit: None = Depends(signing_rate_limit),
 ) -> RejectSigningResponse:
     return reject_signing(raw_token, payload, db, request_meta)
 
@@ -546,35 +559,65 @@ def complete_signing(
             detail="This recipient has no assigned signature fields",
         )
     fields_by_id = {field.id: field for field in fields}
-    signatures_by_id = {
-        signature.field_id: decode_signature_image(
-            signature.signature_image_base64
-        )
-        for signature in payload.signatures
-    }
-    submitted_field_ids = set(signatures_by_id)
+    submissions_by_id = {submission.field_id: submission for submission in payload.signatures}
+    submitted_field_ids = set(submissions_by_id)
     if submitted_field_ids - fields_by_id.keys():
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="A submitted signature field does not belong to this document",
         )
-    required_field_ids = {
-        field.id for field in fields if field.required
-    }
-    if required_field_ids - submitted_field_ids:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Every required signature field must be completed",
-        )
-
-    completed_at = datetime.now(timezone.utc)
-    token.used_at = completed_at
-    token.revoked_at = completed_at
     recipient = (
         db.get(DocumentRecipient, token.recipient_id)
         if token.recipient_id is not None
         else None
     )
+    stamp_values: dict[uuid.UUID, bytes | str | bool] = {}
+    audit_values: dict[str, object] = {}
+    completion_date = datetime.now(timezone.utc).date().isoformat()
+    recipient_name = recipient.name if recipient is not None else token.recipient_name
+    recipient_email = recipient.email if recipient is not None else token.recipient_email
+    for field in fields:
+        field_type = getattr(field.field_type, "value", field.field_type)
+        submission = submissions_by_id.get(field.id)
+        if field_type in ("SIGNATURE", "INITIALS"):
+            if submission is None or submission.signature_image_base64 is None:
+                if field.required:
+                    raise HTTPException(status_code=422, detail="Every required signature field must be completed")
+                continue
+            stamp_values[field.id] = decode_signature_image(submission.signature_image_base64)
+        elif field_type == "DATE_SIGNED":
+            stamp_values[field.id] = completion_date
+        elif field_type == "FULL_NAME":
+            stamp_values[field.id] = recipient_name
+        elif field_type == "EMAIL":
+            stamp_values[field.id] = recipient_email
+        elif field_type == "TEXT":
+            value = submission.value_text if submission is not None else None
+            if value is not None:
+                value = value.strip()
+            max_length = (
+                field.validation_config.get("max_length")
+                if isinstance(field.validation_config, dict)
+                else None
+            )
+            if isinstance(max_length, int) and value is not None and len(value) > max_length:
+                raise HTTPException(status_code=422, detail="Text field exceeds configured max_length")
+            if field.required and not value:
+                raise HTTPException(status_code=422, detail="Every required text field must be completed")
+            if value:
+                stamp_values[field.id] = value
+                audit_values[str(field.id)] = value
+        elif field_type == "CHECKBOX":
+            value = submission.value_bool if submission is not None else None
+            if field.required and value is not True:
+                raise HTTPException(status_code=422, detail="Every required checkbox must be checked")
+            if value is not None:
+                stamp_values[field.id] = value
+                audit_values[str(field.id)] = value
+
+    completed_at = datetime.now(timezone.utc)
+    token.used_at = completed_at
+    token.revoked_at = completed_at
     if recipient is not None:
         recipient.status = RecipientStatus.SIGNED
         recipient.signed_at = completed_at
@@ -593,8 +636,8 @@ def complete_signing(
         stamped_pdf = stamp_signatures_on_pdf(
             current_pdf,
             [
-                (fields_by_id[field_id], image_bytes)
-                for field_id, image_bytes in signatures_by_id.items()
+                (fields_by_id[field_id], value)
+                for field_id, value in stamp_values.items()
             ],
         )
         digest_before_certificate = hashlib.sha256(stamped_pdf).hexdigest()
@@ -617,13 +660,15 @@ def complete_signing(
         if recipient is None:
             signed_event_metadata = {
                 "recipient_name": token.recipient_name,
-                "signature_count": len(signatures_by_id),
+                "signature_count": len(stamp_values),
+                "field_values": audit_values,
             }
         else:
             signed_event_metadata = {
                 "recipient_id": str(recipient.id),
                 "recipient_name": recipient.name,
-                "signature_count": len(signatures_by_id),
+                "signature_count": len(stamp_values),
+                "field_values": audit_values,
             }
         record_audit_event(
             db,
@@ -634,6 +679,21 @@ def complete_signing(
             request_meta=request_meta,
             metadata=signed_event_metadata,
         )
+        enqueue_webhook_event(
+            db,
+            owner_id=document.owner_id,
+            event_type="recipient.signed",
+            document_id=document.id,
+            payload={"document_id": str(document.id), "recipient_id": str(recipient.id) if recipient else None},
+        )
+        if is_final_signature:
+            enqueue_webhook_event(
+                db,
+                owner_id=document.owner_id,
+                event_type="envelope.completed",
+                document_id=document.id,
+                payload={"document_id": str(document.id), "status": "SIGNED"},
+            )
         db.flush()
 
         if is_final_signature:
@@ -686,6 +746,21 @@ def complete_signing(
                     "pre_certificate_sha256": pre_certificate_sha256,
                     "signed_sha256": signed_sha256,
                 },
+            )
+        for field in fields:
+            field_type = getattr(field.field_type, "value", field.field_type)
+            if field_type not in ("TEXT", "CHECKBOX", "DATE_SIGNED", "FULL_NAME", "EMAIL"):
+                continue
+            value = stamp_values.get(field.id)
+            db.add(
+                FieldSubmission(
+                    document_id=document.id,
+                    field_id=field.id,
+                    recipient_id=recipient.id if recipient is not None else None,
+                    field_type=field.field_type,
+                    value_text=value if isinstance(value, str) else None,
+                    value_bool=value if isinstance(value, bool) else None,
+                )
             )
 
         if (
@@ -813,6 +888,13 @@ def reject_signing(
         actor_email=token.recipient_email,
         request_meta=request_meta,
         metadata=metadata,
+    )
+    enqueue_webhook_event(
+        db,
+        owner_id=document.owner_id,
+        event_type="envelope.declined",
+        document_id=document.id,
+        payload={"document_id": str(document.id), "recipient_id": str(recipient.id) if recipient else None},
     )
     try:
         db.commit()

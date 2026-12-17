@@ -3,14 +3,12 @@ from __future__ import annotations
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, event, pool
+from sqlalchemy import MetaData, engine_from_config, event, pool
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.core.config import settings
-from app.models import Base
-
-
+from app.core.database import NAMING_CONVENTION
 @compiles(JSONB, "sqlite")
 def compile_jsonb_for_sqlite(_type, _compiler, **_kwargs):
     return "JSON"
@@ -22,7 +20,7 @@ config.set_main_option("sqlalchemy.url", migration_database_url.replace("%", "%%
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-target_metadata = Base.metadata
+target_metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
 def run_migrations_offline() -> None:

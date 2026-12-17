@@ -1,5 +1,6 @@
 import type {
   AuditEvent,
+  BulkSendBatch,
   DocumentRecipient,
   DocumentRecord,
   DocumentStatus,
@@ -15,6 +16,13 @@ import type {
   TokenResponse,
   User,
   VoidDocumentResponse,
+  TemplateRecord,
+  TemplateRole,
+  TemplateField,
+  WebhookEndpoint,
+  WebhookDelivery,
+  VerifyResponse,
+  RichFieldSubmission,
 } from './types'
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '/api').replace(/\/$/, '')
@@ -237,7 +245,7 @@ export const api = {
 
   completeSigning: (
     token: string,
-    signatures: { field_id: string; signature_image_base64: string }[],
+    signatures: RichFieldSubmission[],
   ) =>
     guestRequestAt<{ document_id: string; status: string; signed_sha256: string }>(
       '/public/sign/complete',
@@ -251,4 +259,55 @@ export const api = {
       token,
       { method: 'POST', body: JSON.stringify({ reason }) },
     ),
+
+  listTemplates: () => apiRequest<TemplateRecord[]>('/templates'),
+  getTemplate: (id: string) => apiRequest<TemplateRecord>(`/templates/${encodeURIComponent(id)}`),
+  createTemplate: (file: File, name: string, description?: string, routingMode = 'PARALLEL') => {
+    const form = new FormData()
+    form.append('file', file)
+    form.append('name', name)
+    if (description) form.append('description', description)
+    form.append('routing_mode', routingMode)
+    return apiRequest<TemplateRecord>('/templates', { method: 'POST', body: form })
+  },
+  saveTemplateRoles: (id: string, roles: { role_name: string; signing_order: number }[]) =>
+    apiRequest<TemplateRole[]>(`/templates/${encodeURIComponent(id)}/roles`, { method: 'PUT', body: JSON.stringify({ roles }) }),
+  saveTemplateFields: (id: string, fields: unknown[]) =>
+    apiRequest<TemplateField[]>(`/templates/${encodeURIComponent(id)}/fields`, { method: 'PUT', body: JSON.stringify({ fields }) }),
+  deleteTemplate: (id: string) => apiRequest<void>(`/templates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  createEnvelopeFromTemplate: (id: string, payload: { title?: string; role_assignments: { role_name: string; name: string; email: string }[]; dispatch?: boolean }) =>
+    apiRequest<{ document_id: string; status: string }>(`/templates/${encodeURIComponent(id)}/envelopes`, { method: 'POST', body: JSON.stringify(payload) }),
+
+  listWebhooks: () => apiRequest<WebhookEndpoint[]>('/webhooks'),
+  createWebhook: (payload: { url: string; signing_secret: string; events: string[]; is_active?: boolean }) =>
+    apiRequest<WebhookEndpoint>('/webhooks', { method: 'POST', body: JSON.stringify(payload) }),
+  updateWebhook: (id: string, payload: Partial<{ url: string; signing_secret: string; events: string[]; is_active: boolean }>) =>
+    apiRequest<WebhookEndpoint>(`/webhooks/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteWebhook: (id: string) => apiRequest<void>(`/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listWebhookDeliveries: (id: string) => apiRequest<WebhookDelivery[]>(`/webhooks/${encodeURIComponent(id)}/deliveries`),
+
+  listBulkBatches: () => apiRequest<BulkSendBatch[]>('/bulk-send'),
+  getBulkBatch: (id: string) => apiRequest<BulkSendBatch>(`/bulk-send/${encodeURIComponent(id)}`),
+  createBulkSend: async (templateId: string, file: File, titlePrefix?: string) => {
+    const form = new FormData()
+    form.append('file', file)
+    if (titlePrefix) form.append('title_prefix', titlePrefix)
+    return apiRequest<BulkSendBatch>(`/bulk-send/${encodeURIComponent(templateId)}`, { method: 'POST', body: form })
+  },
+
+  verifyHash: (sha256: string) =>
+    requestAt<VerifyResponse>(`${API_BASE}/public/verify`, { method: 'POST', body: JSON.stringify({ sha256 }) }),
+  verifyFile: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return requestAt<VerifyResponse>(`${API_BASE}/public/verify/file`, { method: 'POST', body: form })
+  },
+  exportAuditTrail: async (documentId: string, format: 'json' | 'csv') => {
+    const token = getStoredToken()
+    const headers = new Headers()
+    if (token) headers.set('Authorization', `Bearer ${token}`)
+    const response = await fetch(`${API_BASE}/docs/${encodeURIComponent(documentId)}/audit/export?format=${format}`, { headers })
+    if (!response.ok) throw new ApiError('Could not export audit trail', response.status)
+    return { blob: await response.blob(), filename: `audit.${format}` }
+  },
 }

@@ -11,6 +11,10 @@ from app.routers.auth import router as auth_router
 from app.routers.audit import router as audit_router
 from app.routers.documents import router as documents_router
 from app.routers.signing import router as signing_router
+from app.routers.templates import router as templates_router
+from app.routers.webhooks import router as webhooks_router
+from app.routers.bulk_send import router as bulk_send_router
+from app.routers.verify import router as verify_router
 
 
 class SecurityHeadersMiddleware:
@@ -43,7 +47,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_allowed_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Signing-Token"],
     expose_headers=["Content-Disposition"],
 )
@@ -52,6 +56,10 @@ app.include_router(auth_router, prefix="/api")
 app.include_router(documents_router, prefix="/api")
 app.include_router(audit_router, prefix="/api")
 app.include_router(signing_router, prefix="/api")
+app.include_router(templates_router, prefix="/api")
+app.include_router(webhooks_router, prefix="/api")
+app.include_router(bulk_send_router, prefix="/api")
+app.include_router(verify_router, prefix="/api")
 
 
 @app.get("/api/health")

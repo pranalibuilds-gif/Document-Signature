@@ -28,6 +28,7 @@ class DocumentStatus(str, enum.Enum):
     SIGNED = "SIGNED"
     REJECTED = "REJECTED"
     VOIDED = "VOIDED"
+    EXPIRED = "EXPIRED"
 
 
 class RoutingMode(str, enum.Enum):

@@ -107,7 +107,7 @@ def _signature_rect(page: fitz.Page, field: SignatureField) -> fitz.Rect:
 
 def stamp_signatures_on_pdf(
     original_pdf_bytes: bytes,
-    fields_and_signatures: list[tuple[SignatureField, bytes]],
+    fields_and_signatures: list[tuple[SignatureField, bytes | str | bool]],
 ) -> bytes:
     try:
         document = fitz.open(stream=original_pdf_bytes, filetype="pdf")
@@ -121,19 +121,55 @@ def stamp_signatures_on_pdf(
             raise PdfStampingError("Stored PDF is invalid or corrupted")
 
         try:
-            for field, signature_png in fields_and_signatures:
+            for field, value in fields_and_signatures:
                 if field.page_number < 1 or field.page_number > document.page_count:
                     raise PdfStampingError(
                         "Signature field page exceeds the PDF page count"
                     )
                 page = document[field.page_number - 1]
-                page.insert_image(
-                    _signature_rect(page, field),
-                    stream=signature_png,
-                    keep_proportion=True,
-                    overlay=True,
-                    rotate=page.rotation,
-                )
+                rect = _signature_rect(page, field)
+                field_type = getattr(field, "field_type", None)
+                field_type_value = getattr(field_type, "value", field_type)
+                if field_type_value in (None, "SIGNATURE", "INITIALS"):
+                    if not isinstance(value, bytes):
+                        raise PdfStampingError("Signature fields require PNG bytes")
+                    page.insert_image(
+                        rect,
+                        stream=value,
+                        keep_proportion=True,
+                        overlay=True,
+                        rotate=page.rotation,
+                    )
+                elif field_type_value == "CHECKBOX":
+                    if not isinstance(value, bool):
+                        raise PdfStampingError("Checkbox fields require a boolean")
+                    page.draw_rect(rect, color=(0.1, 0.1, 0.1), width=0.8)
+                    if value:
+                        page.draw_line(
+                            fitz.Point(rect.x0 + rect.width * 0.2, rect.y0 + rect.height * 0.5),
+                            fitz.Point(rect.x0 + rect.width * 0.45, rect.y1 - rect.height * 0.2),
+                            color=(0.1, 0.1, 0.1),
+                            width=1.5,
+                        )
+                        page.draw_line(
+                            fitz.Point(rect.x0 + rect.width * 0.45, rect.y1 - rect.height * 0.2),
+                            fitz.Point(rect.x1 - rect.width * 0.15, rect.y0 + rect.height * 0.15),
+                            color=(0.1, 0.1, 0.1),
+                            width=1.5,
+                        )
+                else:
+                    if not isinstance(value, str):
+                        raise PdfStampingError("Text fields require text values")
+                    fontsize = max(5.0, min(12.0, rect.height * 0.55))
+                    page.insert_textbox(
+                        rect,
+                        value,
+                        fontsize=fontsize,
+                        fontname="helv",
+                        color=(0.1, 0.1, 0.1),
+                        align=0,
+                        overlay=True,
+                    )
             return document.tobytes(garbage=4, deflate=True)
         except PdfStampingError:
             raise

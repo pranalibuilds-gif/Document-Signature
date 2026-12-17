@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import csv
+import io
+import json
 import logging
 import re
 import uuid
@@ -28,10 +31,12 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import generate_signing_token
 from app.models import (
+    AuditLog,
     DeliveryStatus,
     Document,
     DocumentRecipient,
     DocumentStatus,
+    FieldSubmission,
     RecipientStatus,
     RoutingMode,
     SignatureField,
@@ -59,6 +64,7 @@ from app.schemas.recipient import (
 )
 from app.services.audit_service import record_audit_event
 from app.services.email_service import EmailBackend, EmailDeliveryError, EmailMessage, get_email_service
+from app.services.webhook_service import enqueue_webhook_event
 from app.services.pdf_service import (
     CertificateParticipant,
     PdfInspectionError,
@@ -149,6 +155,43 @@ def _get_owned_document(
     return document
 
 
+def _sanitize_csv_cell(value: object) -> str:
+    text = "" if value is None else str(value)
+    if text.startswith(("=", "+", "-", "@")):
+        text = "'" + text
+    return text
+
+
+def _sanitize_export_metadata(value: object) -> object:
+    sensitive = {
+        "token",
+        "raw_token",
+        "token_hash",
+        "signing_token",
+        "password",
+        "password_hash",
+        "webhook_signing_secret",
+        "signing_secret",
+    }
+    if isinstance(value, dict):
+        return {
+            str(key): (
+                "[redacted]"
+                if str(key).lower() in sensitive
+                or "token" in str(key).lower()
+                or "secret" in str(key).lower()
+                or "password" in str(key).lower()
+                else _sanitize_export_metadata(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_export_metadata(item) for item in value]
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+        return "[formula neutralized]"
+    return value
+
+
 @router.post(
     "/upload",
     response_model=DocumentResponse,
@@ -236,6 +279,69 @@ def list_documents(
         query = query.where(Document.status == status)
     return list(
         db.scalars(query.order_by(Document.created_at.desc(), Document.id.desc())).all()
+    )
+
+
+@router.get("/{document_id}/audit/export")
+def export_document_audit(
+    document_id: uuid.UUID,
+    format: Literal["json", "csv"] = "json",
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    document = _get_owned_document(db, document_id, current_user.id)
+    events = list(
+        db.scalars(
+            select(AuditLog)
+            .where(AuditLog.document_id == document.id)
+            .order_by(AuditLog.created_at.asc(), AuditLog.id.asc())
+        ).all()
+    )
+    rows = [
+        {
+            "created_at": event.created_at.isoformat(),
+            "event_type": event.event_type,
+            "actor_type": event.actor_type,
+            "actor_email": event.actor_email,
+            "ip_address": event.ip_address,
+            "user_agent": event.user_agent,
+            "metadata_json": _sanitize_export_metadata(event.metadata_json),
+        }
+        for event in events
+    ]
+    filename = f"{document.title or 'document'}-audit"
+    if format == "json":
+        content = json.dumps(rows, ensure_ascii=False, indent=2)
+        return Response(
+            content=content,
+            media_type="application/json",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}.json"',
+            },
+        )
+
+    output = io.StringIO(newline="")
+    fieldnames = [
+        "created_at",
+        "event_type",
+        "actor_type",
+        "actor_email",
+        "ip_address",
+        "user_agent",
+        "metadata_json",
+    ]
+    writer = csv.DictWriter(output, fieldnames=fieldnames, quoting=csv.QUOTE_ALL, lineterminator="\r\n")
+    writer.writeheader()
+    for row in rows:
+        csv_row = dict(row)
+        csv_row["metadata_json"] = json.dumps(row["metadata_json"], ensure_ascii=False, sort_keys=True)
+        writer.writerow({key: _sanitize_csv_cell(value) for key, value in csv_row.items()})
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}.csv"',
+        },
     )
 
 
@@ -464,6 +570,8 @@ def save_signature_fields(
             height_norm=field.height_norm,
             label=field.label,
             required=field.required,
+            field_type=field.field_type,
+            validation_config=field.validation_config,
         )
         for field in payload.fields
     ]
@@ -873,6 +981,13 @@ def send_document_for_signature(
                 "recipient_id": str(recipient.id),
             },
         )
+    enqueue_webhook_event(
+        db,
+        owner_id=current_user.id,
+        event_type="envelope.sent",
+        document_id=document.id,
+        payload={"document_id": str(document.id), "status": "PENDING"},
+    )
 
     try:
         db.commit()
@@ -1049,6 +1164,13 @@ def void_document(
         actor_email=current_user.email,
         request_meta=request_meta,
         metadata={"reason": payload.reason},
+    )
+    enqueue_webhook_event(
+        db,
+        owner_id=current_user.id,
+        event_type="envelope.voided",
+        document_id=document.id,
+        payload={"document_id": str(document.id), "status": "VOIDED"},
     )
     try:
         db.commit()
@@ -1230,24 +1352,50 @@ def self_sign_document(
             detail="Place at least one signature field before self-signing",
         )
     fields_by_id = {field.id: field for field in fields}
-    signatures_by_id = {
-        signature.field_id: decode_signature_image(
-            signature.signature_image_base64
-        )
-        for signature in payload.signatures
-    }
-    submitted_field_ids = set(signatures_by_id)
+    submissions_by_id = {submission.field_id: submission for submission in payload.signatures}
+    submitted_field_ids = set(submissions_by_id)
     if submitted_field_ids - fields_by_id.keys():
         raise HTTPException(
             status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="A submitted signature field does not belong to this document",
         )
-    required_field_ids = {field.id for field in fields if field.required}
-    if required_field_ids - submitted_field_ids:
-        raise HTTPException(
-            status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Every required signature field must be completed",
-        )
+    stamp_values: dict[uuid.UUID, bytes | str | bool] = {}
+    audit_values: dict[str, object] = {}
+    completion_date = datetime.now(timezone.utc).date().isoformat()
+    for field in fields:
+        field_type = getattr(field.field_type, "value", field.field_type)
+        submission = submissions_by_id.get(field.id)
+        if field_type in ("SIGNATURE", "INITIALS"):
+            if submission is None or submission.signature_image_base64 is None:
+                if field.required:
+                    raise HTTPException(status_code=422, detail="Every required signature field must be completed")
+                continue
+            stamp_values[field.id] = decode_signature_image(submission.signature_image_base64)
+        elif field_type == "DATE_SIGNED":
+            stamp_values[field.id] = completion_date
+        elif field_type == "FULL_NAME":
+            stamp_values[field.id] = current_user.name
+        elif field_type == "EMAIL":
+            stamp_values[field.id] = current_user.email
+        elif field_type == "TEXT":
+            value = submission.value_text if submission is not None else None
+            if value is not None:
+                value = value.strip()
+            max_length = field.validation_config.get("max_length") if isinstance(field.validation_config, dict) else None
+            if isinstance(max_length, int) and value is not None and len(value) > max_length:
+                raise HTTPException(status_code=422, detail="Text field exceeds configured max_length")
+            if field.required and not value:
+                raise HTTPException(status_code=422, detail="Every required text field must be completed")
+            if value:
+                stamp_values[field.id] = value
+                audit_values[str(field.id)] = value
+        elif field_type == "CHECKBOX":
+            value = submission.value_bool if submission is not None else None
+            if field.required and value is not True:
+                raise HTTPException(status_code=422, detail="Every required checkbox must be checked")
+            if value is not None:
+                stamp_values[field.id] = value
+                audit_values[str(field.id)] = value
 
     completed_at = now
     signed_storage_key = f"signed/{document.id}/{uuid.uuid4()}.pdf"
@@ -1278,8 +1426,8 @@ def self_sign_document(
         stamped_pdf = stamp_signatures_on_pdf(
             original_pdf,
             [
-                (fields_by_id[field_id], image_bytes)
-                for field_id, image_bytes in signatures_by_id.items()
+                (fields_by_id[field_id], value)
+                for field_id, value in stamp_values.items()
             ],
         )
         pre_certificate_sha256 = hashlib.sha256(stamped_pdf).hexdigest()
@@ -1330,9 +1478,24 @@ def self_sign_document(
                 "original_sha256": document.original_sha256,
                 "pre_certificate_sha256": pre_certificate_sha256,
                 "signed_sha256": signed_sha256,
-                "signature_count": len(signatures_by_id),
+                "signature_count": len(stamp_values),
+                "field_values": audit_values,
             },
         )
+        for field in fields:
+            field_type = getattr(field.field_type, "value", field.field_type)
+            if field_type not in ("TEXT", "CHECKBOX", "DATE_SIGNED", "FULL_NAME", "EMAIL"):
+                continue
+            value = stamp_values.get(field.id)
+            record = FieldSubmission(
+                document_id=document.id,
+                field_id=field.id,
+                recipient_id=None,
+                field_type=field.field_type,
+                value_text=value if isinstance(value, str) else None,
+                value_bool=value if isinstance(value, bool) else None,
+            )
+            db.add(record)
         record_audit_event(
             db,
             document_id=document.id,

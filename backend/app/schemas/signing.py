@@ -17,6 +17,7 @@ from pydantic import (
 )
 
 from app.models.document import DocumentStatus
+from app.models.signature_field import FieldType
 from app.schemas.signature import SignatureFieldResponse
 
 MAX_SIGNATURE_IMAGE_BYTES = 500 * 1024
@@ -80,14 +81,30 @@ class GuestDocumentResponse(BaseModel):
 
 class SignatureSubmission(BaseModel):
     field_id: uuid.UUID
-    signature_image_base64: str = Field(
+    signature_image_base64: str | None = Field(
+        default=None,
         min_length=1,
         max_length=MAX_SIGNATURE_BASE64_LENGTH,
     )
+    value_text: str | None = None
+    value_bool: bool | None = None
+
+    @model_validator(mode="after")
+    def require_one_supported_value(self) -> "SignatureSubmission":
+        supplied = (
+            self.signature_image_base64 is not None
+            or self.value_text is not None
+            or self.value_bool is not None
+        )
+        if not supplied:
+            raise ValueError("A field submission value is required")
+        return self
 
     @field_validator("signature_image_base64")
     @classmethod
-    def validate_signature_image(cls, value: str) -> str:
+    def validate_signature_image(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
         decode_signature_image(value)
         return value
 

@@ -19,6 +19,10 @@ export function AppShell() {
         </Link>
         <nav className="topnav" aria-label="Main navigation">
           <NavLink to="/dashboard">Documents</NavLink>
+          <NavLink to="/templates">Templates</NavLink>
+          <NavLink to="/bulk-send">Bulk Send</NavLink>
+          <NavLink to="/webhooks">Webhooks</NavLink>
+          <NavLink to="/verify">Verify</NavLink>
           <span className="user-chip">{user?.name}</span>
           <button className="button button-quiet button-small" onClick={signOut}>
             Sign out

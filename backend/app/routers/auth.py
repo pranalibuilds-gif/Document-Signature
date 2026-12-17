@@ -19,9 +19,20 @@ from app.core.security import (
 )
 from app.models import User
 from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse, UserResponse
+from app.core.rate_limit import rate_limit_dependency
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 bearer_scheme = HTTPBearer(auto_error=False)
+auth_login_limit = rate_limit_dependency(
+    "auth-login",
+    settings.auth_rate_limit if settings.rate_limit_enabled and settings.environment != "test" else 0,
+    settings.auth_rate_limit_window_seconds,
+)
+auth_register_limit = rate_limit_dependency(
+    "auth-register",
+    settings.auth_rate_limit if settings.rate_limit_enabled and settings.environment != "test" else 0,
+    settings.auth_rate_limit_window_seconds,
+)
 
 
 def _unauthorized() -> HTTPException:
@@ -58,6 +69,7 @@ def get_current_user(
 def register(
     payload: RegisterRequest,
     db: Session = Depends(get_db),
+    _rate_limit: None = Depends(auth_register_limit),
 ) -> User:
     existing_user = db.scalar(select(User).where(User.email == payload.email))
     if existing_user is not None:
@@ -88,6 +100,7 @@ def register(
 def login(
     payload: LoginRequest,
     db: Session = Depends(get_db),
+    _rate_limit: None = Depends(auth_login_limit),
 ) -> TokenResponse:
     user = db.scalar(select(User).where(User.email == payload.email))
     if user is None:

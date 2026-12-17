@@ -19,7 +19,7 @@ from app.models import (
 
 
 def test_core_tables_are_registered_for_migrations() -> None:
-    assert set(Base.metadata.tables) == {
+    assert set(Base.metadata.tables) >= {
         "users",
         "documents",
         "document_recipients",
@@ -27,6 +27,16 @@ def test_core_tables_are_registered_for_migrations() -> None:
         "signing_tokens",
         "audit_logs",
     }
+    assert {
+        "templates",
+        "template_roles",
+        "template_fields",
+        "field_submissions",
+        "webhook_endpoints",
+        "webhook_deliveries",
+        "bulk_send_batches",
+        "bulk_send_items",
+    } <= set(Base.metadata.tables)
 
 
 def test_timestamps_are_timezone_aware() -> None:

@@ -48,6 +48,10 @@ Self-signing follows the draft studio flow and finalizes directly for the
 sender. A completed signing stores a separate final PDF; the original upload is
 retained.
 
+V3 adds reusable templates and role-based field layouts, rich field types,
+bulk CSV dispatch, database-backed expiry/reminder/webhook workers, public
+SHA-256 integrity verification, and owner-scoped audit exports.
+
 ## Capabilities and security
 
 - **Authentication and ownership:** Sender endpoints require a bearer JWT and
@@ -69,6 +73,21 @@ retained.
 - **Sender lifecycle controls:** Pending and action-required envelopes can
   receive manual reminders and be voided. Voiding revokes active links and
   records the lifecycle action.
+- **Templates and bulk send:** Senders can save PDF templates with abstract
+  roles and rich fields, create independent envelopes from templates, and
+  dispatch bounded CSV batches with per-row status tracking.
+- **Rich fields:** SIGNATURE, INITIALS, DATE_SIGNED, FULL_NAME, EMAIL, TEXT,
+  and CHECKBOX fields are supported by the shared field model.
+- **Integrity verification:** The public `/verify` experience accepts a PDF or
+  SHA-256 digest and reports only existence/status-level integrity matches.
+- **Automation:** A CLI/cron worker expires stale envelopes, sends cooldown-
+  controlled reminders, and delivers HMAC-signed webhook events.
+- **Audit exports:** Senders can export chronological audit trails as JSON or
+  formula-neutralized CSV; signing and secret values are scrubbed.
+- **Rate limiting:** Auth, guest signing, and public verification can use
+  configurable in-process fixed/sliding-window limits. In-memory limits apply
+  per process and require a shared store or gateway limiter for multi-worker
+  production deployments.
 - **Self-signing and signature input:** Authenticated senders can finalize a
   draft without external recipients. Drawn, typed cursive, and uploaded
   PNG/JPEG signatures are converted to signature images for visual stamping.
@@ -204,6 +223,31 @@ the local backend. The API health check is
 The frontend's default API base is `/api`. Set `VITE_API_BASE_URL` at build
 time to a backend origin that includes the `/api` prefix when deploying it
 separately.
+
+### V3 worker
+
+From `backend/`, run database-backed tasks manually or from cron:
+
+```powershell
+python -m app.workers.run_worker --task all
+python -m app.workers.run_worker --task expire
+python -m app.workers.run_worker --task remind
+python -m app.workers.run_worker --task webhooks
+```
+
+Email and HTTP delivery are external side effects and should not run inside
+application request database transactions. The worker exits after each selected
+task, so cron schedules should invoke it at the desired interval.
+
+### Public integrity verification
+
+Open `/verify` in the frontend, or call:
+
+- `POST /api/public/verify` with `{ "sha256": "<64-character hex>" }`
+- `POST /api/public/verify/file` with a bounded PDF multipart upload
+
+The public response reports SHA-256 integrity matching only. It does not
+establish signer identity or PAdES/PKCS#7 signing validity.
 
 ## API overview
 

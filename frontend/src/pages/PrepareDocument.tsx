@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent
 import { Document, Page, pdfjs } from 'react-pdf'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api } from '../api/client'
-import type { DocumentRecipient, DocumentRecord, RecipientDispatchResult, RecipientInput, RoutingMode, SignatureFieldInput } from '../api/types'
+import type { DocumentRecipient, DocumentRecord, FieldType, RecipientDispatchResult, RecipientInput, RoutingMode, SignatureFieldInput } from '../api/types'
 import { SignaturePad } from '../components/SignaturePad'
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString()
@@ -11,11 +11,12 @@ interface DragState { pageNumber: number; startX: number; startY: number; curren
 const recipientColors = ['#315d8e', '#7b4fb3', '#23856d', '#b66a27', '#b24d67']
 function clamp(value: number, min: number, max: number) { return Math.max(min, Math.min(max, value)) }
 
-function PreparationPage({ pageNumber, width, fields, recipients, onCreate, onRemove }: {
+function PreparationPage({ pageNumber, width, fields, recipients, fieldType, onCreate, onRemove }: {
   pageNumber: number
   width: number
   fields: SignatureFieldInput[]
   recipients: DocumentRecipient[]
+  fieldType: FieldType
   onCreate: (field: SignatureFieldInput) => void
   onRemove: (index: number) => void
 }) {
@@ -51,7 +52,7 @@ function PreparationPage({ pageNumber, width, fields, recipients, onCreate, onRe
     const heightNorm = enough ? clamp(Math.abs(drag.currentY - drag.startY), 0.045, 0.2) : 0.075
     const x = enough ? Math.min(drag.startX, drag.currentX) : drag.startX - widthNorm / 2
     const y = enough ? Math.min(drag.startY, drag.currentY) : drag.startY - heightNorm / 2
-    onCreate({ page_number: pageNumber, x_norm: clamp(x, 0, 1-widthNorm), y_norm: clamp(y, 0, 1-heightNorm), width_norm: widthNorm, height_norm: heightNorm, label: 'Signature', required: true })
+    onCreate({ page_number: pageNumber, x_norm: clamp(x, 0, 1-widthNorm), y_norm: clamp(y, 0, 1-heightNorm), width_norm: widthNorm, height_norm: heightNorm, label: fieldType, required: true, field_type: fieldType })
   }
   function recipientColor(recipientId?: string | null) {
     const index = recipients.findIndex((recipient) => recipient.id === recipientId)
@@ -95,6 +96,7 @@ export function PrepareDocument() {
   const [dispatched, setDispatched] = useState<RecipientDispatchResult[]>([])
   const [signaturePadField, setSignaturePadField] = useState<string | null>(null)
   const [signatures, setSignatures] = useState<Record<string,string>>({})
+  const [fieldType, setFieldType] = useState<FieldType>('SIGNATURE')
 
   useEffect(() => {
     const element = viewerRef.current
@@ -179,7 +181,7 @@ export function PrepareDocument() {
           {error && <div className="inline-error" role="alert">{error}</div>}
           <div className="pdf-pages">
             {pdfUrl && <Document file={pdfUrl} onLoadSuccess={({numPages})=>setPageCount(numPages)} onLoadError={(reason)=>setError(reason.message)}>
-              {Array.from({length:pageCount},(_,index)=><PreparationPage key={index+1} pageNumber={index+1} width={viewerWidth} fields={fields} recipients={recipients} onCreate={(field)=>{
+              {Array.from({length:pageCount},(_,index)=><PreparationPage key={index+1} pageNumber={index+1} width={viewerWidth} fields={fields} recipients={recipients} fieldType={fieldType} onCreate={(field)=>{
                 const assigned={...field,recipient_id:mode==='others'?(activeRecipientId||null):null}
                 setFields((current)=>[...current,assigned])
               }} onRemove={removeField}/>)}
@@ -188,6 +190,7 @@ export function PrepareDocument() {
         </section>
         <aside className="studio-sidebar">
           <div className="studio-mode-toggle"><button className={mode==='others'?'active':''} onClick={()=>setMode('others')}>Send to others</button><button className={mode==='myself'?'active':''} onClick={()=>setMode('myself')}>Sign myself</button></div>
+          <div className="sidebar-card form-stack"><label className="field-label">Field type</label><select className="select-input" value={fieldType} onChange={(event)=>setFieldType(event.target.value as FieldType)}>{(['SIGNATURE','INITIALS','DATE_SIGNED','FULL_NAME','EMAIL','TEXT','CHECKBOX'] as FieldType[]).map((type)=><option key={type} value={type}>{type}</option>)}</select></div>
           {mode==='others' ? (
             <form className="sidebar-card form-stack" onSubmit={saveRecipients}>
               <p className="eyebrow">RECIPIENTS</p><h2>Routing</h2>
