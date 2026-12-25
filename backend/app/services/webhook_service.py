@@ -1,3 +1,5 @@
+"""Webhook event queueing and HTTP delivery helpers."""
+
 from __future__ import annotations
 
 import hashlib

@@ -1,3 +1,5 @@
+"""Pydantic schemas for document verification responses."""
+
 from __future__ import annotations
 
 import re

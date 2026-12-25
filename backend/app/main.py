@@ -1,3 +1,5 @@
+"""FastAPI application assembly and cross-cutting HTTP middleware."""
+
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Depends, FastAPI
 from sqlalchemy import text
@@ -18,6 +20,8 @@ from app.routers.verify import router as verify_router
 
 
 class SecurityHeadersMiddleware:
+    """Adds a conservative browser security baseline to every HTTP response."""
+
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 

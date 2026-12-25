@@ -1,3 +1,4 @@
+// Webhook endpoint configuration and delivery-monitoring UI.
 import { useEffect, useState, type FormEvent } from 'react'
 import { api } from '../api/client'
 import type { WebhookEndpoint } from '../api/types'
@@ -12,7 +13,13 @@ export function Webhooks() {
   const [error, setError] = useState('')
 
   async function refresh() { setEndpoints(await api.listWebhooks()) }
-  useEffect(() => { void refresh().catch((reason) => setError(String(reason))) }, [])
+  useEffect(() => {
+    let cancelled = false
+    void api.listWebhooks()
+      .then((items) => { if (!cancelled) setEndpoints(items) })
+      .catch((reason) => { if (!cancelled) setError(String(reason)) })
+    return () => { cancelled = true }
+  }, [])
   async function create(event: FormEvent) {
     event.preventDefault()
     try { await api.createWebhook({ url, signing_secret: secret, events: selectedEvents }); setUrl(''); setSecret(''); await refresh() }

@@ -1,3 +1,4 @@
+// Campaign UI for uploading recipient CSV data and sending documents in bulk.
 import { useEffect, useState } from 'react'
 import { api } from '../api/client'
 import type { BulkSendBatch, TemplateRecord } from '../api/types'
@@ -13,7 +14,17 @@ export function BulkSend() {
     setTemplates(await api.listTemplates())
     setBatches(await api.listBulkBatches())
   }
-  useEffect(() => { void refresh().catch((reason) => setError(String(reason))) }, [])
+  useEffect(() => {
+    let cancelled = false
+    void Promise.all([api.listTemplates(), api.listBulkBatches()])
+      .then(([templateItems, batchItems]) => {
+        if (cancelled) return
+        setTemplates(templateItems)
+        setBatches(batchItems)
+      })
+      .catch((reason) => { if (!cancelled) setError(String(reason)) })
+    return () => { cancelled = true }
+  }, [])
 
   async function dispatch() {
     if (!templateId || !file) return

@@ -1,3 +1,4 @@
+// Central HTTP client for authenticated and guest API calls.
 import type {
   AuditEvent,
   BulkSendBatch,

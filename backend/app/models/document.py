@@ -1,3 +1,5 @@
+"""Core document and document-lifecycle database models."""
+
 from __future__ import annotations
 
 import enum

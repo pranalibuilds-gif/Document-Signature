@@ -1,3 +1,5 @@
+"""SQLAlchemy engine, session, and database base configuration."""
+
 from __future__ import annotations
 
 from collections.abc import Generator
@@ -60,6 +62,7 @@ SessionLocal = sessionmaker(
 
 
 def get_db() -> Generator[Session, None, None]:
+    """Provide a request-scoped SQLAlchemy session and always release it."""
     db = SessionLocal()
     try:
         yield db

@@ -1,3 +1,4 @@
+// Authenticated document list, upload entry point, and document actions.
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../api/client'

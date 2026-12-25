@@ -1,3 +1,4 @@
+/* Global browser defaults and application-wide theme variables. */
 @import "tailwindcss";
 
 :root {

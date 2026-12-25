@@ -1,3 +1,5 @@
+"""Background worker entry point for queued delivery tasks."""
+
 from __future__ import annotations
 
 import argparse

@@ -1,3 +1,4 @@
+// Application bootstrap: mount React and install the routing provider.
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'

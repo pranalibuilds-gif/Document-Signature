@@ -1,3 +1,4 @@
+// Top-level route definitions and authentication guards.
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { useAuth } from './auth/useAuth'
 import { AppShell } from './components/AppShell'

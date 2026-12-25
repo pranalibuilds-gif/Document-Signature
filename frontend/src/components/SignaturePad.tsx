@@ -1,3 +1,4 @@
+// Pointer-based signature canvas and signature-image encoding component.
 import { useEffect, useRef, useState, type ChangeEvent, type PointerEvent } from 'react'
 
 interface SignaturePadProps {

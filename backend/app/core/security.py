@@ -1,3 +1,5 @@
+"""Authentication helpers and signing-token cryptography."""
+
 from __future__ import annotations
 
 import hashlib

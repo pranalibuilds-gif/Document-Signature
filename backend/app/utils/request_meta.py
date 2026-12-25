@@ -1,3 +1,5 @@
+"""Helpers for extracting trusted request metadata for audit records."""
+
 from __future__ import annotations
 
 import ipaddress

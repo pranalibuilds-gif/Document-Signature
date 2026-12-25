@@ -1,3 +1,5 @@
+"""Pydantic schemas for recipients, routing, and dispatch."""
+
 from __future__ import annotations
 
 import uuid

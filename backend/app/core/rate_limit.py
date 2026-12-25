@@ -1,3 +1,5 @@
+"""In-process request rate limiting utilities."""
+
 from __future__ import annotations
 
 import threading
@@ -7,8 +9,8 @@ from collections.abc import Callable
 
 from fastapi import HTTPException, Request, status
 
-# In-process only. Shared/multi-worker deployments must replace this with a shared
-# store (for example Redis) or configure an external gateway limiter.
+# This state is local to one process; multi-worker deployments need a shared
+# store (for example Redis) or an external gateway limiter.
 
 class InMemoryRateLimiter:
     def __init__(self) -> None:

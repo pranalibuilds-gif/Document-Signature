@@ -1,3 +1,4 @@
+// Shared API response and request types used by the React frontend.
 export type DocumentStatus = 'DRAFT' | 'PENDING' | 'ACTION_REQUIRED' | 'SIGNED' | 'REJECTED' | 'VOIDED' | 'EXPIRED'
 export type RoutingMode = 'PARALLEL' | 'SEQUENTIAL'
 export type RecipientStatus = 'WAITING' | 'PENDING' | 'SIGNED' | 'DECLINED'

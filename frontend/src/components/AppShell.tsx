@@ -1,3 +1,4 @@
+// Main authenticated application frame and navigation.
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { useAuth } from '../auth/useAuth'
 

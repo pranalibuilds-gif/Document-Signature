@@ -1,3 +1,5 @@
+"""Pydantic schemas for reusable document templates."""
+
 from __future__ import annotations
 
 import uuid

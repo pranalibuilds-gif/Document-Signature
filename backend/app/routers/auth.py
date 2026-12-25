@@ -1,3 +1,5 @@
+"""Registration, login, and authenticated-user API routes."""
+
 from __future__ import annotations
 
 from datetime import timedelta

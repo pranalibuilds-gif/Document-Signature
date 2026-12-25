@@ -1,3 +1,4 @@
+// Authentication provider that restores and manages the active user session.
 import {
   useCallback,
   useEffect,

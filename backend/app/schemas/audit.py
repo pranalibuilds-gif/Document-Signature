@@ -1,3 +1,5 @@
+"""Pydantic schemas for audit-log responses."""
+
 from __future__ import annotations
 
 import uuid

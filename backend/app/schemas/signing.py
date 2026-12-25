@@ -1,3 +1,5 @@
+"""Pydantic schemas and helpers for public signing submissions."""
+
 from __future__ import annotations
 
 import base64

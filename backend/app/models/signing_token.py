@@ -1,3 +1,5 @@
+"""Secure per-recipient signing-token database model."""
+
 from __future__ import annotations
 
 import enum

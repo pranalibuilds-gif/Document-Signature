@@ -1,3 +1,5 @@
+"""Audit-log database model."""
+
 from __future__ import annotations
 
 import uuid

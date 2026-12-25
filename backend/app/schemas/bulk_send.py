@@ -1,3 +1,5 @@
+"""Pydantic schemas for bulk-send operations."""
+
 from __future__ import annotations
 
 import uuid

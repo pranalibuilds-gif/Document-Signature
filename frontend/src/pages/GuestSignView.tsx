@@ -1,3 +1,4 @@
+// Guest-facing signing workflow opened from a recipient signing link.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Document, Page, pdfjs } from 'react-pdf'
 import { Link } from 'react-router-dom'

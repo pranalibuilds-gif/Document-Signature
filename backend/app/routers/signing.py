@@ -1,3 +1,5 @@
+"""Public signing-session routes and signed-document submission."""
+
 from __future__ import annotations
 
 import hashlib
@@ -157,6 +159,7 @@ def _get_signing_context(
 
     token_id, document_id = token_reference
     if for_update:
+        # Lock the parent first so concurrent signing paths use one lock order.
         document = db.scalar(
             select(Document)
             .where(Document.id == document_id)
@@ -585,6 +588,8 @@ def complete_signing(
                     raise HTTPException(status_code=422, detail="Every required signature field must be completed")
                 continue
             stamp_values[field.id] = decode_signature_image(submission.signature_image_base64)
+        # These values come from the server clock and verified signer identity,
+        # never from guest-submitted field values.
         elif field_type == "DATE_SIGNED":
             stamp_values[field.id] = completion_date
         elif field_type == "FULL_NAME":
@@ -640,6 +645,7 @@ def complete_signing(
                 for field_id, value in stamp_values.items()
             ],
         )
+        # The certificate embeds this digest, so hash the PDF before appending it.
         digest_before_certificate = hashlib.sha256(stamped_pdf).hexdigest()
 
         recipients = list(
@@ -806,6 +812,7 @@ def complete_signing(
                     },
                 )
 
+        # Commit state and queued webhook rows before delivering external side effects.
         db.commit()
         committed = True
         if next_recipient is not None and next_token is not None:

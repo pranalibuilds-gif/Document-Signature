@@ -1,3 +1,4 @@
+// Authentication context contract shared across hooks and providers.
 import { createContext } from 'react'
 import type { User } from '../api/types'
 

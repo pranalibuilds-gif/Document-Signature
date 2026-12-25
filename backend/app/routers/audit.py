@@ -1,3 +1,5 @@
+"""API routes for audit-event review and export."""
+
 from __future__ import annotations
 
 import uuid

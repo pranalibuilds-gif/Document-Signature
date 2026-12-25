@@ -1,3 +1,4 @@
+// Modal workflow for uploading a PDF and creating a document.
 import { useState, type FormEvent } from 'react'
 import { api } from '../api/client'
 import type { DocumentRecord } from '../api/types'

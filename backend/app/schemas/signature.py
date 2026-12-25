@@ -1,3 +1,5 @@
+"""Pydantic schemas for signature-field placement and sending."""
+
 from __future__ import annotations
 
 import uuid

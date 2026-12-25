@@ -1,3 +1,4 @@
+// PDF field-placement studio for recipients, routing, and self-signing.
 import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent } from 'react'
 import { Document, Page, pdfjs } from 'react-pdf'
 import { Link, useNavigate, useParams } from 'react-router-dom'
@@ -25,6 +26,7 @@ function PreparationPage({ pageNumber, width, fields, recipients, fieldType, onC
   const [preview, setPreview] = useState<DragState | null>(null)
   const pageFields = fields.map((field, index) => ({ field, index })).filter(({ field }) => field.page_number === pageNumber)
   function getPoint(event: PointerEvent<HTMLDivElement>) {
+    // Store pointer coordinates as page-relative values so fields survive resize and zoom changes.
     const bounds = event.currentTarget.getBoundingClientRect()
     return { x: clamp((event.clientX - bounds.left) / bounds.width, 0, 1), y: clamp((event.clientY - bounds.top) / bounds.height, 0, 1) }
   }

@@ -1,3 +1,4 @@
+// Convenience hook for reading the current authentication state.
 import { useContext } from 'react'
 import { AuthContext } from './context'
 

@@ -1,3 +1,5 @@
+"""Document-template listing and creation API routes."""
+
 from __future__ import annotations
 
 import hashlib
@@ -301,6 +303,7 @@ def create_envelope_from_template(template_id: uuid.UUID, payload: CreateEnvelop
     try:
         db.flush()
         document.original_storage_key = f"originals/{document.id}.pdf"
+        # Keep each envelope's original independent of later template changes.
         storage.save_bytes(document.original_storage_key, template_pdf, content_type="application/pdf")
         role_by_id = {role.id: role for role in roles}
         assignment_by_name = {assignment.role_name: assignment for assignment in payload.role_assignments}

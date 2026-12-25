@@ -1,3 +1,5 @@
+"""Bulk-send campaign database models."""
+
 from __future__ import annotations
 
 import enum

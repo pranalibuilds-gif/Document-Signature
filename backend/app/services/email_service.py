@@ -1,3 +1,5 @@
+"""Email delivery abstraction for SMTP and provider integrations."""
+
 from __future__ import annotations
 
 import html

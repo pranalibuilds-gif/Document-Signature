@@ -1,3 +1,5 @@
+"""Storage abstraction for local filesystems and S3-compatible object stores."""
+
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath, PureWindowsPath

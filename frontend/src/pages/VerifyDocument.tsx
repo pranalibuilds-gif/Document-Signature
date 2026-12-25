@@ -1,3 +1,4 @@
+// Public document-verification page for uploaded PDF hashes.
 import { useState } from 'react'
 import { api } from '../api/client'
 import type { VerifyResponse } from '../api/types'

@@ -1,3 +1,5 @@
+"""Pydantic schemas for document records and self-signing."""
+
 from __future__ import annotations
 
 import uuid

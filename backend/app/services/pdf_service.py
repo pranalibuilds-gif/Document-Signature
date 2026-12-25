@@ -1,3 +1,5 @@
+"""PDF inspection, signature stamping, and completion-certificate generation."""
+
 from __future__ import annotations
 
 import hashlib

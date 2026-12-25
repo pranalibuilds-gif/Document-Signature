@@ -1,3 +1,5 @@
+"""Creation of durable audit-log events."""
+
 from __future__ import annotations
 
 import uuid

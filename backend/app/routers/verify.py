@@ -1,3 +1,5 @@
+"""Public document-integrity verification API routes."""
+
 from __future__ import annotations
 
 import hashlib
@@ -27,6 +29,7 @@ VERIFICATION_NOTE = (
 
 
 def _verify_digest(db: Session, digest: str) -> VerifyResponse:
+    # Public matches expose only status-level results, never document metadata.
     signed_document = db.scalar(
         select(Document).where(
             Document.signed_sha256 == digest,
@@ -79,4 +82,5 @@ async def verify_file(file: UploadFile = File(...), db: Session = Depends(get_db
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Uploaded file is not a PDF",
         )
+    # Hash the bounded upload in memory without persisting or exposing its contents.
     return _verify_digest(db, hashlib.sha256(pdf_bytes).hexdigest())

@@ -1,3 +1,4 @@
+// Template library UI for creating and starting reusable documents.
 import { useEffect, useState, type FormEvent } from 'react'
 import { api } from '../api/client'
 import type { TemplateRecord } from '../api/types'
@@ -12,7 +13,13 @@ export function Templates() {
   async function refresh() {
     setTemplates(await api.listTemplates())
   }
-  useEffect(() => { void refresh().catch((reason) => setError(String(reason))) }, [])
+  useEffect(() => {
+    let cancelled = false
+    void api.listTemplates()
+      .then((items) => { if (!cancelled) setTemplates(items) })
+      .catch((reason) => { if (!cancelled) setError(String(reason)) })
+    return () => { cancelled = true }
+  }, [])
 
   async function create(event: FormEvent) {
     event.preventDefault()

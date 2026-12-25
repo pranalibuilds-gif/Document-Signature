@@ -1,3 +1,5 @@
+"""Signature-field placement database model."""
+
 from __future__ import annotations
 
 import uuid

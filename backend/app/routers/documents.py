@@ -1,3 +1,5 @@
+"""Document upload, lifecycle, recipient, field, and export API routes."""
+
 from __future__ import annotations
 
 import hashlib
@@ -157,12 +159,14 @@ def _get_owned_document(
 
 def _sanitize_csv_cell(value: object) -> str:
     text = "" if value is None else str(value)
+    # Spreadsheet formula prefixes must not become executable when CSVs are opened.
     if text.startswith(("=", "+", "-", "@")):
         text = "'" + text
     return text
 
 
 def _sanitize_export_metadata(value: object) -> object:
+    # Audit downloads can contain attacker-controlled metadata and signing secrets.
     sensitive = {
         "token",
         "raw_token",
@@ -989,6 +993,7 @@ def send_document_for_signature(
         payload={"document_id": str(document.id), "status": "PENDING"},
     )
 
+    # Commit tokens and queued webhooks before delivering external side effects.
     try:
         db.commit()
     except SQLAlchemyError:
@@ -1371,6 +1376,8 @@ def self_sign_document(
                     raise HTTPException(status_code=422, detail="Every required signature field must be completed")
                 continue
             stamp_values[field.id] = decode_signature_image(submission.signature_image_base64)
+        # These values come from the server clock and authenticated account,
+        # never from client-submitted field values.
         elif field_type == "DATE_SIGNED":
             stamp_values[field.id] = completion_date
         elif field_type == "FULL_NAME":
@@ -1430,6 +1437,7 @@ def self_sign_document(
                 for field_id, value in stamp_values.items()
             ],
         )
+        # The certificate embeds this digest, so hash the PDF before appending it.
         pre_certificate_sha256 = hashlib.sha256(stamped_pdf).hexdigest()
         signed_pdf = append_completion_certificate(
             stamped_pdf,

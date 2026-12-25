@@ -1,3 +1,5 @@
+"""Webhook configuration and delivery API routes."""
+
 from __future__ import annotations
 
 import uuid

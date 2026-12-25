@@ -1,3 +1,5 @@
+"""API routes for creating bulk-send document campaigns."""
+
 from __future__ import annotations
 
 import csv

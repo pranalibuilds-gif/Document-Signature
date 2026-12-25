@@ -52,6 +52,16 @@ V3 adds reusable templates and role-based field layouts, rich field types,
 bulk CSV dispatch, database-backed expiry/reminder/webhook workers, public
 SHA-256 integrity verification, and owner-scoped audit exports.
 
+### Release highlights
+
+- **V1:** Account authentication, private PDF upload, sender preparation, and
+  guest signing.
+- **V2:** Multi-recipient parallel/sequential routing, lifecycle controls,
+  audit events, and completion certificates.
+- **V3:** Reusable templates, rich fields, CSV bulk send, expiry/reminder and
+  webhook workers, public integrity verification, audit exports, and
+  configurable rate limiting.
+
 ## Capabilities and security
 
 - **Authentication and ownership:** Sender endpoints require a bearer JWT and
@@ -187,6 +197,12 @@ before running Compose.
 
 ### 2. Configure and run the backend
 
+The local PostgreSQL service from the previous step is used by the app and
+Alembic. Run `alembic upgrade head` against that database before starting the
+backend. If Docker/PostgreSQL is unavailable locally, run the live migration
+in the deployment environment instead; offline SQL generation is not a
+substitute for applying the migration.
+
 ```powershell
 cd backend
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
@@ -229,6 +245,7 @@ separately.
 From `backend/`, run database-backed tasks manually or from cron:
 
 ```powershell
+# Choose one task: all, expire, remind, or webhooks.
 python -m app.workers.run_worker --task all
 python -m app.workers.run_worker --task expire
 python -m app.workers.run_worker --task remind
@@ -296,10 +313,11 @@ PAdES/PKCS#7 signing and do not themselves provide PAdES signing guarantees.
 
 ## Tests
 
-Run backend tests and dependency validation from `backend/`:
+The backend tests create isolated SQLite databases and do not require Docker or
+a PostgreSQL service. From `backend/`, run the suite and dependency check:
 
 ```powershell
-python -m pytest
+python -m pytest -q
 python -m pip check
 ```
 
@@ -309,6 +327,18 @@ Run frontend production checks from `frontend/`:
 npm run build
 npm run lint
 ```
+
+To generate (but not execute) PostgreSQL migration SQL from `backend/`, provide
+PostgreSQL URLs and run:
+
+```powershell
+$env:DATABASE_URL = "postgresql+psycopg://user:password@host:5432/signature_db"
+$env:MIGRATION_DATABASE_URL = $env:DATABASE_URL
+alembic upgrade head --sql
+```
+
+Apply the live migration with `alembic upgrade head` in the deployment
+environment that has database connectivity and migration credentials.
 
 The backend tests cover authentication, ownership, file handling, dispatch and
 token rotation, guest signing, audit events, coordinate stamping, and

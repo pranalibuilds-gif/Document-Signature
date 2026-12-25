@@ -1,3 +1,5 @@
+"""Submitted field-value database model."""
+
 from __future__ import annotations
 
 import uuid
